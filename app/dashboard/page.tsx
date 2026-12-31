@@ -1,5 +1,5 @@
 import * as Sentry from "@sentry/nextjs";
-import { Activity, CheckCircle2, Clock3, Globe, LogOut, Settings, ShieldCheck, XCircle } from "lucide-react";
+import { Activity, ArrowRight, CheckCircle2, Clock3, FileSearch, Globe, LogOut, Settings, ShieldCheck, XCircle } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
@@ -7,11 +7,12 @@ import { createClient } from "@/lib/supabase/server";
 import { logout } from "@/app/auth/actions";
 import { WebsiteAuditForm } from "@/components/website-audit-form";
 
-export const metadata: Metadata = { title: "Dashboard | RankPulse" };
+export const metadata: Metadata = { title: "Dashboard | RankPulse", robots: { index: false, follow: false } };
 export const dynamic = "force-dynamic";
 
 type Workspace = { id: string; name: string };
 type Site = { id: string; url: string };
+type AuditSummary = { id: string; score: number | null; aeo_score: unknown; geo_score: unknown };
 type AuditJob = {
   id: string;
   url: string;
@@ -20,6 +21,7 @@ type AuditJob = {
   lease_expires_at: string;
   finished_at: string | null;
   error: string | null;
+  audit: AuditSummary | null;
 };
 
 function displayAuditStatus(job: AuditJob): "running" | "completed" | "failed" | "expired" {
@@ -61,6 +63,25 @@ function formatAuditDate(value: string): string {
   }).format(date) + " IST";
 }
 
+function validScore(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 100 ? value : null;
+}
+
+function ScoreCard({ label, value }: { label: string; value: unknown }) {
+  const result = validScore(value);
+  return (
+    <article className="rounded-xl border bg-card p-5">
+      <h3 className="text-sm font-medium text-muted-foreground">{label}</h3>
+      <p className="mt-3 flex items-baseline gap-1"><span className="text-3xl font-semibold tabular-nums">{result ?? "—"}</span>{result !== null && <span className="text-sm text-muted-foreground">/100</span>}</p>
+      {result === null ? <p className="mt-3 text-xs text-muted-foreground">Not available</p> : (
+        <div className="mt-3 h-2 overflow-hidden rounded-full bg-muted" role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={result}>
+          <div className={`h-full rounded-full ${result >= 80 ? "bg-primary" : result >= 50 ? "bg-amber-500" : "bg-destructive"}`} style={{ width: `${result}%` }} />
+        </div>
+      )}
+    </article>
+  );
+}
+
 async function loadDashboard() {
   try {
     const supabase = await createClient();
@@ -80,22 +101,20 @@ async function loadDashboard() {
     let jobs: AuditJob[] = [];
     let auditHistoryError = false;
 
-    if (crawlerEnabled) {
-      try {
-        const { data: audits, error: auditsError } = await supabase
-          .from("audit_jobs")
-          .select("id, url, status, started_at, lease_expires_at, finished_at, error")
-          .eq("workspace_id", workspace.id)
-          .order("started_at", { ascending: false })
-          .limit(10)
-          .returns<AuditJob[]>();
+    try {
+      const { data: audits, error: auditsError } = await supabase
+        .from("audit_jobs")
+        .select("id, url, status, started_at, lease_expires_at, finished_at, error, audit:audits!audit_jobs_audit_id_fkey(id, score, aeo_score:data->analysis->readiness->aeoScore, geo_score:data->analysis->readiness->geoScore)")
+        .eq("workspace_id", workspace.id)
+        .order("started_at", { ascending: false })
+        .limit(10)
+        .returns<AuditJob[]>();
 
-        if (auditsError) throw auditsError;
-        jobs = audits ?? [];
-      } catch {
-        Sentry.captureException(new Error("Dashboard audit history could not be loaded."));
-        auditHistoryError = true;
-      }
+      if (auditsError) throw auditsError;
+      jobs = audits ?? [];
+    } catch {
+      Sentry.captureException(new Error("Dashboard audit history could not be loaded."));
+      auditHistoryError = true;
     }
 
     return {
@@ -103,6 +122,7 @@ async function loadDashboard() {
       workspace,
       sites: sites ?? [],
       jobs,
+      latestAudit: jobs.find(job => job.status === "completed" && Boolean(job.audit)) ?? null,
       crawlerEnabled,
       auditHistoryError,
       email: user.email ?? "Account",
@@ -146,8 +166,25 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
           <div className="mt-6">
             <WebsiteAuditForm enabled={result.crawlerEnabled} />
           </div>
-          {result.crawlerEnabled && (
-            <section className="mt-6 rounded-xl border bg-card p-5 sm:p-6">
+          {result.latestAudit?.audit && (
+            <section className="mt-6" aria-label="Latest completed audit">
+              <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 flex-1 basis-48">
+                  <h2 className="text-lg font-semibold">Latest audit scores</h2>
+                  <p className="mt-1 break-all text-sm text-muted-foreground">{result.latestAudit.url}</p>
+                  <p className="mt-1 text-xs text-muted-foreground">{formatAuditDate(result.latestAudit.finished_at ?? result.latestAudit.started_at)}</p>
+                </div>
+                <Link href={`/report/${result.latestAudit.audit.id}`} className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:opacity-90"><FileSearch className="size-4" aria-hidden="true" /> View report <ArrowRight className="size-4" aria-hidden="true" /></Link>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-3">
+                <ScoreCard label="SEO score" value={result.latestAudit.audit.score} />
+                <ScoreCard label="AEO score" value={result.latestAudit.audit.aeo_score} />
+                <ScoreCard label="GEO score" value={result.latestAudit.audit.geo_score} />
+              </div>
+              <p className="mt-3 text-xs text-muted-foreground">Scores reflect scanned pages and diagnostic checks, not search rankings.</p>
+            </section>
+          )}
+          <section className="mt-6 rounded-xl border bg-card p-5 sm:p-6">
               <h2 className="text-lg font-semibold">Recent audits</h2>
               {result.auditHistoryError ? (
                 <p role="alert" className="mt-3 text-sm text-destructive">
@@ -180,17 +217,24 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
                             </p>
                           )}
                         </div>
-                        <span className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium ${status.style}`}>
-                          <StatusIcon className="size-3.5" aria-hidden="true" />
-                          {status.label}
-                        </span>
+                        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:justify-end">
+                          {state === "completed" && job.audit && (
+                            <>
+                              <span className="rounded-full bg-muted px-3 py-1.5 text-xs font-medium tabular-nums">SEO {validScore(job.audit.score) ?? "—"}{validScore(job.audit.score) !== null ? "/100" : ""}</span>
+                              <Link href={`/report/${job.audit.id}`} className="inline-flex items-center gap-1 rounded-lg border px-3 py-2 text-xs font-semibold text-primary hover:bg-muted">View report <ArrowRight className="size-3.5" aria-hidden="true" /></Link>
+                            </>
+                          )}
+                          <span className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium ${status.style}`}>
+                            <StatusIcon className="size-3.5" aria-hidden="true" />
+                            {status.label}
+                          </span>
+                        </div>
                       </li>
                     );
                   })}
                 </ul>
               )}
             </section>
-          )}
           <section className="mt-6 rounded-xl border bg-card p-5 sm:p-6">
             <h2 className="text-lg font-semibold">Your websites</h2>
             {result.sites.length === 0 ? (
