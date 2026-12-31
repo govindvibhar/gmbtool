@@ -16,13 +16,13 @@ export default function Home() {
           <Activity className="size-7 text-primary" aria-hidden="true" />
           RankPulse
         </Link>
-        <a href="#tools" className="text-sm font-medium text-primary hover:underline">Explore tools</a>
+        <nav aria-label="Account" className="flex items-center gap-3 sm:gap-5"><Link href="/login" className="text-sm font-medium text-primary hover:underline">Sign in</Link><Link href="/signup" className="rounded-lg bg-primary px-3 py-2 text-sm font-medium text-primary-foreground hover:opacity-90">Get started</Link></nav>
       </header>
       <section className="mx-auto max-w-6xl px-6 py-16 sm:py-24">
         <div className="max-w-3xl">
           <h1 className="text-4xl leading-tight font-semibold tracking-tight sm:text-6xl">Know what holds your website back.</h1>
           <p className="mt-6 max-w-xl text-lg leading-8 text-muted-foreground">Bring website audits, keyword visibility and local business optimization into one place.</p>
-          <a href="#tools" className="mt-8 inline-flex items-center gap-2 rounded-lg bg-primary px-5 py-3 font-medium text-primary-foreground hover:opacity-90">Explore RankPulse <ArrowUpRight className="size-4" aria-hidden="true" /></a>
+          <Link href="/signup" className="mt-8 inline-flex items-center gap-2 rounded-lg bg-primary px-5 py-3 font-medium text-primary-foreground hover:opacity-90">Get started <ArrowUpRight className="size-4" aria-hidden="true" /></Link>
         </div>
         <section id="tools" className="mt-16 grid gap-4 sm:grid-cols-3" aria-label="RankPulse tools">
           {modules.map(({ title, description, icon: Icon }) => (
