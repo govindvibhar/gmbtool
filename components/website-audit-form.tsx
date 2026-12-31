@@ -1,7 +1,8 @@
 "use client";
 
 import * as Sentry from "@sentry/nextjs";
-import { CheckCircle2, Globe, LoaderCircle, ScanSearch } from "lucide-react";
+import { ArrowRight, CheckCircle2, Globe, LoaderCircle, ScanSearch } from "lucide-react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useId, useRef, useState, type FormEvent } from "react";
 
@@ -13,6 +14,10 @@ interface AuditSuccess {
   auditId: string;
   scannedPages: number | null;
   attemptedPages: number | null;
+  seoScore: number | null;
+  aeoScore: number | null;
+  geoScore: number | null;
+  geminiStatus: "completed" | "skipped" | "failed" | null;
 }
 
 function normalizeWebsite(value: string): string | null {
@@ -70,6 +75,12 @@ function parseSuccess(value: unknown): AuditSuccess | null {
     "attemptedPages" in value ? value.attemptedPages : null,
   );
 
+  const score = (number: unknown): number | null =>
+    typeof number === "number" && Number.isInteger(number) && number >= 0 && number <= 100
+      ? number
+      : null;
+  const geminiStatus = "geminiStatus" in value ? value.geminiStatus : null;
+
   return {
     auditId: value.auditId,
     scannedPages,
@@ -79,6 +90,12 @@ function parseSuccess(value: unknown): AuditSuccess | null {
       attemptedPages >= scannedPages
         ? attemptedPages
         : null,
+    seoScore: score("seoScore" in value ? value.seoScore : null),
+    aeoScore: score("aeoScore" in value ? value.aeoScore : null),
+    geoScore: score("geoScore" in value ? value.geoScore : null),
+    geminiStatus: geminiStatus === "completed" || geminiStatus === "skipped" || geminiStatus === "failed"
+      ? geminiStatus
+      : null,
   };
 }
 
@@ -149,6 +166,7 @@ export function WebsiteAuditForm({ enabled }: WebsiteAuditFormProps) {
             : "The website audit could not be completed. Please try again later.";
 
         setError(message);
+        router.refresh();
         return;
       }
 
@@ -171,6 +189,7 @@ export function WebsiteAuditForm({ enabled }: WebsiteAuditFormProps) {
           "Unable to complete the website audit request. Please try again later.",
         );
       }
+      router.refresh();
     } finally {
       window.clearTimeout(timeout);
       inFlight.current = false;
@@ -187,7 +206,7 @@ export function WebsiteAuditForm({ enabled }: WebsiteAuditFormProps) {
         <div>
           <h2 className="text-lg font-semibold">Website audit</h2>
           <p id={helpId} className="mt-1 text-sm text-muted-foreground">
-            Scan up to 10 public pages for SEO issues.
+            Scan up to 10 public pages for SEO, AEO and GEO issues.
           </p>
         </div>
       </div>
@@ -246,7 +265,7 @@ export function WebsiteAuditForm({ enabled }: WebsiteAuditFormProps) {
 
       {pending && (
         <div role="status" className="mt-4 rounded-lg bg-muted p-3 text-sm text-muted-foreground">
-          Checking the website. This may take up to 90 seconds.
+          Checking the website and preparing your report. This may take about two minutes.
         </div>
       )}
 
@@ -266,8 +285,8 @@ export function WebsiteAuditForm({ enabled }: WebsiteAuditFormProps) {
           className="mt-4 flex items-start gap-3 rounded-lg border bg-accent p-4 text-accent-foreground"
         >
           <CheckCircle2 className="mt-0.5 size-5 shrink-0" aria-hidden="true" />
-          <div>
-            <p className="text-sm font-semibold">Audit data saved</p>
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-semibold">Audit report saved</p>
             {result.scannedPages !== null && (
               <p className="mt-1 text-sm">
                 {result.scannedPages} page{result.scannedPages === 1 ? "" : "s"} scanned
@@ -277,7 +296,26 @@ export function WebsiteAuditForm({ enabled }: WebsiteAuditFormProps) {
                   : ""}.
               </p>
             )}
-            <p className="mt-1 text-sm">SEO scoring will appear after analysis.</p>
+            {(result.seoScore !== null || result.aeoScore !== null || result.geoScore !== null) && (
+              <dl className="mt-3 grid grid-cols-3 gap-2">
+                {([
+                  ["SEO", result.seoScore],
+                  ["AEO", result.aeoScore],
+                  ["GEO", result.geoScore],
+                ] as const).map(([label, score]) => (
+                  <div key={label} className="min-w-0 rounded-lg border border-border bg-card p-2 text-card-foreground sm:p-3">
+                    <dt className="text-xs font-medium text-muted-foreground">{label}</dt>
+                    <dd className="mt-1 font-semibold tabular-nums">{score === null ? "—" : score}<span className="text-xs font-normal text-muted-foreground">{score === null ? "" : "/100"}</span></dd>
+                  </div>
+                ))}
+              </dl>
+            )}
+            {result.geminiStatus === "failed" && <p className="mt-3 text-xs">AI suggestions could not be generated. Your standard audit is saved.</p>}
+            {result.geminiStatus === "skipped" && <p className="mt-3 text-xs">Standard audit saved without AI suggestions.</p>}
+            {result.geminiStatus === "completed" && <p className="mt-3 text-xs">AI recommendations are included in your report.</p>}
+            <Link href={`/report/${result.auditId}`} className="mt-4 inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary sm:w-auto">
+              View report <ArrowRight className="size-4" aria-hidden="true" />
+            </Link>
           </div>
         </div>
       )}
