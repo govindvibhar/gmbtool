@@ -1,16 +1,65 @@
 import * as Sentry from "@sentry/nextjs";
-import { Activity, Globe, LogOut, Settings, ShieldCheck } from "lucide-react";
+import { Activity, CheckCircle2, Clock3, Globe, LogOut, Settings, ShieldCheck, XCircle } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { logout } from "@/app/auth/actions";
+import { WebsiteAuditForm } from "@/components/website-audit-form";
 
 export const metadata: Metadata = { title: "Dashboard | RankPulse" };
 export const dynamic = "force-dynamic";
 
 type Workspace = { id: string; name: string };
 type Site = { id: string; url: string };
+type AuditJob = {
+  id: string;
+  url: string;
+  status: "running" | "completed" | "failed";
+  started_at: string;
+  lease_expires_at: string;
+  finished_at: string | null;
+  error: string | null;
+};
+
+function displayAuditStatus(job: AuditJob): "running" | "completed" | "failed" | "expired" {
+  return job.status === "running" && Date.parse(job.lease_expires_at) <= Date.now()
+    ? "expired"
+    : job.status;
+}
+
+const auditStatus = {
+  running: {
+    label: "Running",
+    icon: Clock3,
+    style: "bg-amber-50 text-amber-800",
+  },
+  completed: {
+    label: "Completed",
+    icon: CheckCircle2,
+    style: "bg-accent text-accent-foreground",
+  },
+  failed: {
+    label: "Failed",
+    icon: XCircle,
+    style: "bg-destructive/10 text-destructive",
+  },
+  expired: {
+    label: "Expired",
+    icon: Clock3,
+    style: "bg-muted text-muted-foreground",
+  },
+} as const;
+
+function formatAuditDate(value: string): string {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "Date unavailable";
+  return new Intl.DateTimeFormat("en-IN", {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone: "Asia/Kolkata",
+  }).format(date) + " IST";
+}
 
 async function loadDashboard() {
   try {
@@ -27,7 +76,37 @@ async function loadDashboard() {
     const { data: sites, error: sitesError } = await supabase.from("sites").select("id, url").eq("workspace_id", workspace.id).order("created_at", { ascending: false }).returns<Site[]>();
     if (sitesError) throw sitesError;
 
-    return { status: "ready", workspace, sites: sites ?? [], email: user.email ?? "Account" } as const;
+    const crawlerEnabled = process.env.CRAWLER_ENABLED === "true";
+    let jobs: AuditJob[] = [];
+    let auditHistoryError = false;
+
+    if (crawlerEnabled) {
+      try {
+        const { data: audits, error: auditsError } = await supabase
+          .from("audit_jobs")
+          .select("id, url, status, started_at, lease_expires_at, finished_at, error")
+          .eq("workspace_id", workspace.id)
+          .order("started_at", { ascending: false })
+          .limit(10)
+          .returns<AuditJob[]>();
+
+        if (auditsError) throw auditsError;
+        jobs = audits ?? [];
+      } catch {
+        Sentry.captureException(new Error("Dashboard audit history could not be loaded."));
+        auditHistoryError = true;
+      }
+    }
+
+    return {
+      status: "ready",
+      workspace,
+      sites: sites ?? [],
+      jobs,
+      crawlerEnabled,
+      auditHistoryError,
+      email: user.email ?? "Account",
+    } as const;
   } catch (error) {
     Sentry.captureException(error);
     return { status: "error" } as const;
@@ -64,7 +143,66 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
             <article className="rounded-xl border bg-card p-5"><Globe className="mb-4 size-6 text-primary" aria-hidden="true" /><p className="text-sm text-muted-foreground">Websites</p><p className="mt-2 text-3xl font-semibold tabular-nums">{result.sites.length}</p></article>
             <article className="rounded-xl border bg-card p-5"><Settings className="mb-4 size-6 text-primary" aria-hidden="true" /><p className="text-sm text-muted-foreground">Workspace status</p><p className="mt-2 text-lg font-semibold">Ready</p></article>
           </div>
-          <section className="mt-6 rounded-xl border bg-card p-5 sm:p-6"><h2 className="text-lg font-semibold">Your websites</h2>{result.sites.length === 0 ? <p className="mt-3 text-sm text-muted-foreground">No websites added yet. Website management will be available with the audit module.</p> : <ul className="mt-4 divide-y">{result.sites.map(site => <li key={site.id} className="break-all py-3 text-sm">{site.url}</li>)}</ul>}</section>
+          <div className="mt-6">
+            <WebsiteAuditForm enabled={result.crawlerEnabled} />
+          </div>
+          {result.crawlerEnabled && (
+            <section className="mt-6 rounded-xl border bg-card p-5 sm:p-6">
+              <h2 className="text-lg font-semibold">Recent audits</h2>
+              {result.auditHistoryError ? (
+                <p role="alert" className="mt-3 text-sm text-destructive">
+                  Audit history is temporarily unavailable.
+                </p>
+              ) : result.jobs.length === 0 ? (
+                <p className="mt-3 text-sm text-muted-foreground">
+                  Your audit history will appear here after your first scan.
+                </p>
+              ) : (
+                <ul className="mt-3 divide-y">
+                  {result.jobs.map((job) => {
+                    const state = displayAuditStatus(job);
+                    const status = auditStatus[state];
+                    const StatusIcon = status.icon;
+
+                    return (
+                      <li key={job.id} className="flex flex-wrap items-start justify-between gap-3 py-4">
+                        <div className="min-w-0 flex-1 basis-48">
+                          <p className="break-all text-sm font-medium">{job.url}</p>
+                          <p className="mt-1 text-xs text-muted-foreground">
+                            <time dateTime={job.started_at}>{formatAuditDate(job.started_at)}</time>
+                          </p>
+                          {state === "failed" && job.error && (
+                            <p className="mt-2 break-words text-sm text-destructive">{job.error}</p>
+                          )}
+                          {state === "expired" && (
+                            <p className="mt-2 text-sm text-muted-foreground">
+                              This scan did not finish within the time limit.
+                            </p>
+                          )}
+                        </div>
+                        <span className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium ${status.style}`}>
+                          <StatusIcon className="size-3.5" aria-hidden="true" />
+                          {status.label}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
+          )}
+          <section className="mt-6 rounded-xl border bg-card p-5 sm:p-6">
+            <h2 className="text-lg font-semibold">Your websites</h2>
+            {result.sites.length === 0 ? (
+              <p className="mt-3 text-sm text-muted-foreground">
+                No websites added yet.
+              </p>
+            ) : (
+              <ul className="mt-4 divide-y">
+                {result.sites.map(site => <li key={site.id} className="break-all py-3 text-sm">{site.url}</li>)}
+              </ul>
+            )}
+          </section>
         </>}
       </section>
     </main>
