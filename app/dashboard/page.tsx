@@ -34,8 +34,8 @@ async function loadDashboard() {
   }
 }
 
-export default async function Dashboard({ searchParams }: { searchParams: Promise<{ error?: string }> }) {
-  const { error } = await searchParams;
+export default async function Dashboard({ searchParams }: { searchParams: Promise<{ error?: string; checkout?: string }> }) {
+  const { error, checkout } = await searchParams;
   if (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY) redirect("/login?error=configuration");
   const result = await loadDashboard();
   if (result.status === "unauthenticated") redirect("/login");
@@ -43,13 +43,18 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
   return (
     <main className="min-h-screen">
       <header className="border-b bg-card">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-5 py-4 sm:px-8">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-5 py-4 sm:px-8">
           <Link href="/" className="flex items-center gap-2 text-xl font-semibold"><Activity className="size-6 text-primary" aria-hidden="true" />RankPulse</Link>
-          <form action={logout}><button type="submit" className="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm font-medium hover:bg-muted"><LogOut className="size-4" aria-hidden="true" /> Sign out</button></form>
+          <nav aria-label="Workspace navigation" className="flex flex-wrap items-center gap-3 sm:gap-5">
+            <Link href="/pricing" className="text-sm font-medium text-primary hover:underline">Pricing</Link>
+            <Link href="/settings" className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline"><Settings className="size-4" aria-hidden="true" /> Billing settings</Link>
+            <form action={logout}><button type="submit" className="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm font-medium hover:bg-muted"><LogOut className="size-4" aria-hidden="true" /> Sign out</button></form>
+          </nav>
         </div>
       </header>
       <section className="mx-auto max-w-6xl px-5 py-10 sm:px-8">
         {error === "logout" && <p role="alert" className="mb-4 rounded-lg border p-3 text-sm">Sign-out failed. Please try again.</p>}
+        {checkout === "success" && <p role="status" className="mb-4 rounded-lg border bg-card p-4 text-sm">You have returned from checkout. Your subscription status is confirmed separately by Stripe. <Link href="/settings" className="font-medium text-primary underline">Check billing status</Link>.</p>}
         {result.status === "error" ? <div role="alert" className="rounded-xl border bg-card p-6"><h1 className="text-xl font-semibold">Workspace unavailable</h1><p className="mt-2 text-sm text-muted-foreground">Your workspace could not be loaded. Please try again later.</p></div> : <>
           <div className="flex flex-wrap items-end justify-between gap-3">
             <div><p className="text-sm text-muted-foreground">Workspace</p><h1 className="mt-1 text-3xl font-semibold tracking-tight">{result.workspace.name}</h1><p className="mt-2 break-all text-sm text-muted-foreground">{result.email}</p></div>
