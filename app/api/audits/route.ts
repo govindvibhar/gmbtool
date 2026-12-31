@@ -1,6 +1,9 @@
 import * as Sentry from "@sentry/nextjs";
 import { createClient as createAdminClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
+import { auditAnswerReadiness, type AnswerReadinessAudit } from "@/lib/audit/answer-readiness";
+import { auditWithGemini, type GeminiAudit } from "@/lib/audit/gemini";
+import { auditSeo, type SeoAudit } from "@/lib/audit/seo";
 import type { CrawlResult } from "@/lib/crawler/crawl";
 import { CrawlUrlError, normalizeCrawlUrl } from "@/lib/crawler/url";
 import { createClient } from "@/lib/supabase/server";
@@ -10,6 +13,16 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 120;
 
 const MAX_REQUEST_BYTES = 4096;
+const MAX_RESULT_BYTES = 7 * 1024 * 1024;
+
+interface WebsiteAuditResult extends CrawlResult {
+  analysis: {
+    version: 1;
+    seo: SeoAudit;
+    readiness: AnswerReadinessAudit;
+    gemini: GeminiAudit;
+  };
+}
 
 interface Reservation {
   job_id: string;
@@ -167,7 +180,7 @@ export async function POST(request: Request) {
     }
 
     const finish = async (
-      data: CrawlResult | null,
+      data: WebsiteAuditResult | null,
       error: string | null,
     ): Promise<string | null> => {
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -243,13 +256,44 @@ export async function POST(request: Request) {
 
     if (
       result.pages.length > reservation.page_limit ||
-      Buffer.byteLength(JSON.stringify(result), "utf8") > 7 * 1024 * 1024
+      Buffer.byteLength(JSON.stringify(result), "utf8") > MAX_RESULT_BYTES
     ) {
       return await fail("The audit result exceeded supported limits.", 422);
     }
 
+    let enriched: WebsiteAuditResult;
+
     try {
-      const auditId = await finish(result, null);
+      const seo = auditSeo(result);
+      const readiness = auditAnswerReadiness(result);
+
+      if (seo.score === null) {
+        return await fail("No scored website pages were available.", 422);
+      }
+
+      let gemini: GeminiAudit;
+      try {
+        gemini = await auditWithGemini(result, seo, readiness);
+      } catch {
+        Sentry.captureException(new Error("Gemini analysis could not be completed."));
+        gemini = { status: "failed", reason: "provider_error" };
+      }
+
+      enriched = {
+        ...result,
+        analysis: { version: 1, seo, readiness, gemini },
+      };
+
+      if (Buffer.byteLength(JSON.stringify(enriched), "utf8") > MAX_RESULT_BYTES) {
+        return await fail("The audit result exceeded supported limits.", 422);
+      }
+    } catch {
+      Sentry.captureException(new Error("Website audit analysis failed."));
+      return await fail("Website audit analysis failed.", 500);
+    }
+
+    try {
+      const auditId = await finish(enriched, null);
 
       if (!auditId) {
         return reply({
@@ -265,6 +309,10 @@ export async function POST(request: Request) {
         status: "completed",
         scannedPages: scanned,
         attemptedPages: result.pages.length,
+        seoScore: enriched.analysis.seo.score,
+        aeoScore: enriched.analysis.readiness.aeoScore,
+        geoScore: enriched.analysis.readiness.geoScore,
+        geminiStatus: enriched.analysis.gemini.status,
       }, 201);
     } catch {
       Sentry.captureException(new Error("Website audit could not be saved."));
