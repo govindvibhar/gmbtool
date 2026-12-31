@@ -77,8 +77,10 @@ export async function createCheckoutSession(input: CheckoutInput): Promise<{ id:
       "line_items[0][quantity]": "1",
       "metadata[workspace_id]": input.workspaceId,
       "metadata[plan]": input.plan,
+      "metadata[reservation_key]": input.idempotencyKey,
       "subscription_data[metadata][workspace_id]": input.workspaceId,
       "subscription_data[metadata][plan]": input.plan,
+      "subscription_data[metadata][reservation_key]": input.idempotencyKey,
     });
     if (input.customerId) form.set("customer", input.customerId);
 
@@ -90,5 +92,17 @@ export async function createCheckoutSession(input: CheckoutInput): Promise<{ id:
   } catch (error) {
     Sentry.captureException(error);
     throw new Error("Unable to create checkout session");
+  }
+}
+
+export async function retrieveStripeSubscription(subscriptionId: string): Promise<StripeObject> {
+  try {
+    if (!/^sub_[A-Za-z0-9]+$/.test(subscriptionId)) throw new Error("Invalid Stripe subscription ID");
+    const subscription = await stripeRequest(`subscriptions/${subscriptionId}`);
+    if (subscription.id !== subscriptionId) throw new Error("Mismatched Stripe subscription");
+    return subscription;
+  } catch (error) {
+    Sentry.captureException(error);
+    throw new Error("Unable to retrieve Stripe subscription");
   }
 }
