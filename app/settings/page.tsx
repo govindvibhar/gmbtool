@@ -5,6 +5,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { billingPlans, formatMonthlyPrice, isBillingPlan } from "@/lib/billing/plans";
 import { createClient } from "@/lib/supabase/server";
+import { BillingActionButton } from "@/components/billing-action-button";
 
 export const metadata: Metadata = { title: "Billing settings | RankPulse" };
 export const dynamic = "force-dynamic";
@@ -42,6 +43,8 @@ export default async function SettingsPage() {
   if (result.status === "no_workspace") redirect("/dashboard");
   const subscription = result.status === "ready" ? result.subscription : null;
   const plan = subscription && isBillingPlan(subscription.plan) ? subscription.plan : null;
+  const stripeKey = process.env.STRIPE_SECRET_KEY;
+  const portalEnabled = process.env.STRIPE_CHECKOUT_ENABLED === "true" && Boolean(stripeKey && /^(sk|rk)_test_/.test(stripeKey) && subscription?.stripe_customer_id && !subscription.stripe_livemode && process.env.STRIPE_WEBHOOK_SECRET && process.env.SUPABASE_SERVICE_ROLE_KEY);
 
   return (
     <main className="min-h-screen">
@@ -64,7 +67,11 @@ export default async function SettingsPage() {
                   <div><p className="text-sm text-muted-foreground">Status</p><p className="mt-1 font-medium capitalize">{subscription.status.replaceAll("_", " ")}</p>{!subscription.stripe_livemode && <p className="mt-1 text-sm text-muted-foreground">Test subscription</p>}</div>
                   <div><p className="text-sm text-muted-foreground">Current period ends</p><p className="mt-1 font-medium">{periodLabel(subscription.current_period_end)}</p></div>
                 </div>
-                <p className="mt-6 text-sm text-muted-foreground">Secure billing management will be available when payment setup is complete.</p>
+                <div className="mt-6 max-w-sm space-y-4">
+                  <BillingActionButton kind="portal" enabled={portalEnabled} />
+                  {portalEnabled && <p className="text-sm text-muted-foreground">Manage your test subscription, payment details and invoices in Stripe.</p>}
+                  {["canceled", "incomplete_expired"].includes(subscription.status) && <Link href="/pricing" className="inline-flex text-sm font-medium text-primary hover:underline">View plans</Link>}
+                </div>
               </>
             ) : (
               <div className="mt-6"><p className="font-medium">No subscription yet</p><p className="mt-2 text-sm text-muted-foreground">Explore the available plans for your workspace.</p><Link href="/pricing" className="mt-5 inline-flex rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-primary-foreground hover:opacity-90">View plans</Link></div>
