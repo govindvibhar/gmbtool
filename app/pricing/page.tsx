@@ -2,11 +2,14 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { Activity, Check } from "lucide-react";
 import { billingPlans, formatMonthlyPrice, type BillingPlan } from "@/lib/billing/plans";
+import { BillingActionButton } from "@/components/billing-action-button";
 
 export const metadata: Metadata = {
   title: "Pricing | RankPulse",
   description: "Choose the RankPulse SEO subscription that fits your business.",
 };
+
+export const dynamic = "force-dynamic";
 
 const planDetails: Record<BillingPlan, { description: string; features: string[] }> = {
   starter: {
@@ -22,6 +25,9 @@ const planDetails: Record<BillingPlan, { description: string; features: string[]
 const planOrder: BillingPlan[] = ["starter", "pro"];
 
 export default function PricingPage() {
+  const key = process.env.STRIPE_SECRET_KEY;
+  const testMode = Boolean(key && /^(sk|rk)_test_/.test(key));
+  const checkoutEnabled = process.env.STRIPE_CHECKOUT_ENABLED === "true" && testMode && Boolean(process.env.STRIPE_PRICE_STARTER && process.env.STRIPE_PRICE_PRO && process.env.STRIPE_WEBHOOK_SECRET && process.env.SUPABASE_SERVICE_ROLE_KEY);
   return (
     <main className="min-h-screen">
       <header className="mx-auto flex max-w-6xl items-center justify-between border-b px-6 py-5">
@@ -48,11 +54,14 @@ export default function PricingPage() {
                   <li key={feature} className="flex items-start gap-3 text-sm"><Check className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />{feature}</li>
                 ))}
               </ul>
-              <Link href="/signup" className="mt-8 w-full rounded-lg bg-primary px-4 py-3 text-center text-sm font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">Create an account</Link>
+              <div className="mt-8 space-y-3">
+                <BillingActionButton kind="checkout" plan={plan} enabled={checkoutEnabled} />
+                <Link href="/signup" className="block text-center text-sm font-medium text-primary hover:underline">Create an account</Link>
+              </div>
             </article>
           ))}
         </div>
-        <p role="status" className="mt-6 text-center text-sm text-muted-foreground">Subscriptions are not yet available. No payment is collected when you create an account.</p>
+        <p role="status" className="mt-6 text-center text-sm text-muted-foreground">{checkoutEnabled ? "Test checkout is enabled. No real payment will be collected. Sign in and open your dashboard before choosing a plan." : "Subscriptions are not yet available. No payment is collected when you create an account."}</p>
       </section>
     </main>
   );
