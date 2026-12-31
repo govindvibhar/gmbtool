@@ -10,7 +10,8 @@
     "build": "next build",
     "start": "node .next/standalone/server.js",
     "lint": "eslint .",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "postbuild": "node -e \"const fs = require('node:fs'); fs.cpSync('.next/static', '.next/standalone/.next/static', { recursive: true }); if (fs.existsSync('public')) fs.cpSync('public', '.next/standalone/public', { recursive: true })\""
   },
   "dependencies": {
     "@sentry/nextjs": "^10.0.0",
