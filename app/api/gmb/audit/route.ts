@@ -1,7 +1,8 @@
 import * as Sentry from "@sentry/nextjs";
 import { createClient as createAdminClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
-import { auditGmbLocation } from "@/lib/gmb/audit";
+import { auditGmbLocation, type GmbCheckId } from "@/lib/gmb/audit";
+import { buildGmbActionPlan, type GmbActionPlan, type GmbActionProgress, type GmbActionProgressStatus } from "@/lib/gmb/action-plan";
 import { getGmbLocation, GmbApiError } from "@/lib/gmb/client";
 import { encryptGmbRefreshToken, GmbOAuthError, GMB_SCOPE, refreshGmbAccessToken } from "@/lib/gmb/oauth";
 import { createClient } from "@/lib/supabase/server";
@@ -11,6 +12,7 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 30;
 
 const LOCATION_NAME = /^locations\/[0-9]{1,100}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_BODY_BYTES = 1024;
 const WINDOW_MS = 60000;
 const WORKSPACE_COOLDOWN_MS = 20000;
@@ -98,6 +100,21 @@ async function locationNameFrom(request: Request): Promise<string> {
   } finally {
     reader.releaseLock();
   }
+}
+
+function parseProgressRow(value: unknown, profileId: string): GmbActionProgress {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid action progress row.");
+  const row = value as Record<string, unknown>;
+  if (row.gmb_profile_id !== profileId || typeof row.check_id !== "string" ||
+      typeof row.status !== "string" || typeof row.updated_at !== "string") {
+    throw new Error("Invalid action progress row.");
+  }
+  return {
+    profileId,
+    checkId: row.check_id as GmbCheckId,
+    status: row.status as GmbActionProgressStatus,
+    updatedAt: row.updated_at,
+  };
 }
 
 async function handleAudit(request: Request) {
@@ -218,8 +235,41 @@ async function handleAudit(request: Request) {
       connectionVersion = updated.updated_at;
     }
 
+    const auditedAt = new Date().toISOString();
     const location = await getGmbLocation(tokens.accessToken, locationName);
     const audit = auditGmbLocation(location);
+
+    let actionPlan: GmbActionPlan | null = null;
+    let actionProgress: GmbActionProgress[] | null = null;
+    try {
+      const { data: profileId, error: registrationError } = await admin.rpc("register_gmb_audited_profile", {
+        p_workspace_id: workspace.id,
+        p_owner_id: user.id,
+        p_connection_id: connection.id,
+        p_connection_version: connectionVersion,
+        p_location_name: locationName,
+      });
+
+      if (registrationError) throw new Error("Action plan profile registration failed.");
+      if (profileId === null) return reply({ error: "Your Google connection changed. Try again.", code: "connection_changed" }, 409);
+      if (typeof profileId !== "string" || !UUID.test(profileId)) throw new Error("Invalid action plan profile identity.");
+
+      const { data: progressRows, error: progressError } = await supabase
+        .from("gmb_action_progress")
+        .select("gmb_profile_id, check_id, status, updated_at")
+        .eq("gmb_profile_id", profileId)
+        .limit(13);
+
+      if (progressError || !Array.isArray(progressRows) || progressRows.length > audit.totalChecks) {
+        throw new Error("Action progress lookup failed.");
+      }
+
+      const progress = progressRows.map((row) => parseProgressRow(row, profileId));
+      actionPlan = buildGmbActionPlan({ profileId, auditedAt, audit, progress });
+      actionProgress = progress;
+    } catch {
+      report("GBP audit action plan unavailable.");
+    }
 
     const { data: current, error: verifyError } = await supabase
       .from("gmb_connections")
@@ -237,7 +287,14 @@ async function handleAudit(request: Request) {
 
     if (!current) return reply({ error: "Your Google connection changed. Try again.", code: "connection_changed" }, 409);
 
-    return reply({ locationName, audit, auditedAt: new Date().toISOString() }, 200);
+    return reply({
+      locationName,
+      audit,
+      auditedAt,
+      actionPlan,
+      actionProgress,
+      actionPlanStatus: actionPlan && actionProgress ? "ready" : "unavailable",
+    }, 200);
   } catch (error) {
     if (error instanceof RequestError) return reply({ error: error.message }, error.status);
     if (error instanceof GmbApiError) {
