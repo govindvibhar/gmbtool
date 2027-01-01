@@ -5,6 +5,7 @@ import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import type { IssueSeverity } from "@/lib/audit/seo";
+import { IssueFixActions } from "@/components/issue-fix-actions";
 
 export const metadata: Metadata = {
   title: "Website audit report | RankPulse",
@@ -173,6 +174,9 @@ export default async function AuditReport({ params, searchParams }: {
   const result = await loadAudit(id);
   if (result.status === "unauthenticated") redirect("/login");
   if (result.status === "missing") notFound();
+  const aiFixEnabled = process.env.GEMINI_ENABLED === "true" &&
+    Boolean(process.env.GEMINI_API_KEY?.trim()) &&
+    (process.env.GEMINI_MODEL?.trim() || "gemini-3.1-flash-lite") === "gemini-3.1-flash-lite";
 
   return (
     <main className="min-h-screen">
@@ -229,12 +233,13 @@ export default async function AuditReport({ params, searchParams }: {
                   ))}
                 </nav>
                 <p className="mt-3 text-xs text-muted-foreground">{report.aiStatus === "completed" ? "Includes optional Gemini suggestions. Review AI advice before applying." : report.aiStatus === "failed" ? "AI suggestions are unavailable; standard checks are shown." : "Standard checks shown. AI suggestions were not generated."}</p>
+                {filtered.length > 0 && !aiFixEnabled && <p className="mt-2 text-xs text-muted-foreground">AI fix generation is not configured yet. You can copy the standard recommendations below.</p>}
                 {filtered.length === 0 ? (
                   <div className="mt-5 flex items-start gap-2 rounded-lg bg-muted p-4 text-sm"><CheckCircle2 className="size-5 shrink-0 text-primary" aria-hidden="true" />{report.hasAnalysis ? "No findings for this filter." : "No saved findings for this audit."}</div>
                 ) : (
                   <ul className="mt-4 divide-y">
                     {filtered.map((issue, index) => (
-                      <li key={`${issue.source}-${issue.type}-${index}`} className="grid gap-3 py-4 sm:grid-cols-[7rem_minmax(0,1fr)]">
+                      <li key={`${id}-${issue.source}-${issue.type}-${issue.url}-${index}`} className="grid gap-3 py-4 sm:grid-cols-[7rem_minmax(0,1fr)]">
                         <div className="flex flex-wrap items-start gap-2 sm:flex-col">
                           <span className={`rounded-full px-2.5 py-1 text-xs font-semibold capitalize ${severityStyles[issue.severity]}`}>{issue.severity}</span>
                           <span className="px-1 py-1 text-xs font-medium text-muted-foreground">{issue.source}</span>
@@ -244,6 +249,14 @@ export default async function AuditReport({ params, searchParams }: {
                           <p className="mt-1 break-all text-xs text-muted-foreground">{issue.url}</p>
                           {issue.evidence && <p className="mt-2 break-words text-sm text-muted-foreground">{issue.evidence}</p>}
                           <p className="mt-2 break-words text-sm leading-relaxed"><strong className="font-semibold">Recommended fix: </strong>{issue.fix}</p>
+                          <IssueFixActions
+                            auditId={id}
+                            source={issue.source}
+                            type={issue.type}
+                            url={issue.url}
+                            recommendation={issue.fix}
+                            enabled={aiFixEnabled}
+                          />
                         </div>
                       </li>
                     ))}
