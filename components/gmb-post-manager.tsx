@@ -1,12 +1,13 @@
 "use client";
 
 import * as Sentry from "@sentry/nextjs";
-import { ExternalLink, FileText, LoaderCircle, RefreshCw, Trash2 } from "lucide-react";
+import { Copy, ExternalLink, FileText, LoaderCircle, RefreshCw, Sparkles, Trash2 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useId, useRef, useState } from "react";
 import type { GmbPostPage, GmbPostSummary } from "@/lib/gmb/post-list";
 import type { GmbPostDeleteInput } from "@/lib/gmb/post-delete";
 import type { GmbPostState } from "@/lib/gmb/posts";
+import { assessRejectedGmbPost, createGmbPostFixDraft, GMB_POST_HELP_URL, GMB_POST_POLICY_URL, hasUnfilledPostPlaceholders, type GmbPostFixLanguage, type GmbPostFixTopic } from "@/lib/gmb/post-fix";
 
 type Props = {
   accountName: string;
@@ -123,6 +124,87 @@ async function api(path: "list" | "delete", payload: Record<string, unknown>, si
   return data;
 }
 
+function PostFixEditor({ post, busy, onClose }: { post: GmbPostSummary; busy: boolean; onClose: () => void }) {
+  const editorId = useId();
+  const topic: GmbPostFixTopic | null = post.topic === "STANDARD" || post.topic === "EVENT" || post.topic === "OFFER" ? post.topic : null;
+  const [language, setLanguage] = useState<GmbPostFixLanguage>(() => /^hi(?:-|$)/i.test(post.languageCode ?? "") ? "hi" : "en");
+  const [draft, setDraft] = useState(() => topic ? createGmbPostFixDraft(topic, language).draft : "");
+  const [verified, setVerified] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<"copied" | "failed" | null>(null);
+  const assessment = assessRejectedGmbPost(post);
+  const verification = topic ? createGmbPostFixDraft(topic, language).verification : [];
+  const complete = Boolean(draft.trim()) && draft.trim().length <= 1500 &&
+    !hasUnfilledPostPlaceholders(draft) && !/[<>\x00-\x09\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(draft);
+  const canCopy = !busy && complete && verified;
+
+  function changeLanguage(next: GmbPostFixLanguage) {
+    if (busy || !topic || next === language) return;
+    setLanguage(next);
+    setDraft(createGmbPostFixDraft(topic, next).draft);
+    setVerified(false);
+    setCopyStatus(null);
+  }
+
+  async function copyDraft() {
+    if (!canCopy) return;
+    try {
+      await navigator.clipboard.writeText(draft.trim());
+      setCopyStatus("copied");
+    } catch {
+      Sentry.captureException(new Error("GBP post rewrite clipboard unavailable."));
+      setCopyStatus("failed");
+    }
+  }
+
+  return (
+    <section aria-label="Rejected post fix and rewrite" className="min-w-0 space-y-4 rounded-xl border bg-card p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4 className="flex items-center gap-2 text-sm font-semibold"><Sparkles className="size-4 text-primary" aria-hidden="true" /> Fix &amp; rewrite</h4>
+        <button type="button" className={secondaryClass} onClick={onClose} disabled={busy}>Close rewrite</button>
+      </div>
+      <p className="text-xs text-muted-foreground">Local policy checks only. Google does not provide the exact rejection reason here. The original post is not sent to an AI provider and no Google changes are made.</p>
+      <div className="space-y-2">
+        <h5 className="text-sm font-semibold">Potential issues and review checklist</h5>
+        <ul className="space-y-2">
+          {assessment.issues.map((issue) => <li key={issue.id} className="space-y-1 rounded-lg border bg-background p-3">
+            <div className="flex flex-wrap items-center gap-2"><span className={`rounded-full px-2 py-0.5 text-xs font-medium ${issue.severity === "high" ? "bg-destructive/10 text-destructive" : "bg-muted text-muted-foreground"}`}>{issue.severity === "high" ? "Priority check" : "Review"}</span><span className="text-sm font-medium">{issue.label}</span></div>
+            <p className="text-xs leading-relaxed text-muted-foreground">{issue.guidance}</p>
+          </li>)}
+        </ul>
+        <div className="flex flex-wrap gap-3 text-xs"><a href={GMB_POST_POLICY_URL} target="_blank" rel="noopener noreferrer" className="text-primary underline">Google post policies</a><a href={GMB_POST_HELP_URL} target="_blank" rel="noopener noreferrer" className="text-primary underline">Post management guidance</a></div>
+      </div>
+      {topic ? <div className="space-y-3 border-t pt-3">
+        <div className="space-y-1">
+          <h5 className="text-sm font-semibold">Editable replacement draft</h5>
+          <p className="text-xs text-muted-foreground">Start from a generic template and enter only verified facts. This is not a guarantee of Google approval. Changing language resets the draft.</p>
+        </div>
+        <div className="space-y-1">
+          <label htmlFor={editorId + "-language"} className="block text-sm font-medium">Draft language</label>
+          <select id={editorId + "-language"} value={language} disabled={busy} className="min-h-11 w-full rounded-lg border bg-background px-3 py-2 text-sm" onChange={(event) => { if (event.target.value === "en" || event.target.value === "hi") changeLanguage(event.target.value); }}>
+            <option value="en">English</option><option value="hi">हिंदी</option>
+          </select>
+        </div>
+        <div className="space-y-1">
+          <label htmlFor={editorId + "-draft"} className="block text-sm font-medium">Post draft</label>
+          <textarea id={editorId + "-draft"} value={draft} maxLength={1500} rows={6} disabled={busy}
+            className="w-full resize-y rounded-lg border bg-background p-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2"
+            onChange={(event) => { setDraft(event.target.value); setVerified(false); setCopyStatus(null); }} />
+          <p className="text-right text-xs text-muted-foreground">{draft.length}/1500</p>
+        </div>
+        {hasUnfilledPostPlaceholders(draft) && <p className="text-xs font-medium text-amber-700 dark:text-amber-300">Replace all bracketed placeholders before copying the finished post.</p>}
+        {!complete && !hasUnfilledPostPlaceholders(draft) && <p className="text-xs text-muted-foreground">Enter valid plain text, from 1 to 1,500 characters.</p>}
+        <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground">{verification.map((item) => <li key={item}>{item}</li>)}</ul>
+        <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-primary" checked={verified} disabled={busy || !complete} onChange={(event) => { setVerified(event.target.checked); setCopyStatus(null); }} /><span>I checked the facts and relevant Google policies, replaced the placeholders, and reviewed this draft.</span></label>
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <button type="button" className={buttonClass} disabled={!canCopy} onClick={() => void copyDraft()}><Copy className="size-4" aria-hidden="true" /> Copy finished draft</button>
+          <a href="https://business.google.com/" target="_blank" rel="noopener noreferrer" className={secondaryClass}>Open Google to review <ExternalLink className="size-4" aria-hidden="true" /></a>
+        </div>
+        {copyStatus && <p role="status" className="text-xs text-muted-foreground">{copyStatus === "copied" ? "Draft copied. Review the complete post, including media and action links, in Google before publishing." : "Clipboard unavailable. Select the text and copy it manually."}</p>}
+      </div> : <p className="rounded-lg border bg-background p-3 text-sm text-muted-foreground">This post type is not supported by the rewrite editor. Review and correct it directly in Google.</p>}
+    </section>
+  );
+}
+
 export function GmbPostManager({ accountName, locationName, locationTitle, deleteEnabled = false, disabled = false, onBusyChange, onConnectionChanged }: Props) {
   const id = useId();
   const router = useRouter();
@@ -133,6 +215,7 @@ export function GmbPostManager({ accountName, locationName, locationTitle, delet
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [selectedVersion, setSelectedVersion] = useState<string | null>(null);
+  const [fixVersion, setFixVersion] = useState<string | null>(null);
   const [approved, setApproved] = useState(false);
   const [needsRefresh, setNeedsRefresh] = useState(false);
   const [attempted, setAttempted] = useState<Set<string>>(() => new Set());
@@ -186,6 +269,7 @@ export function GmbPostManager({ accountName, locationName, locationTitle, delet
     const cursor = next ? page?.nextPageToken : undefined;
     const nextNumber = next ? pageNumber + 1 : 1;
     clearApproval();
+    setFixVersion(null);
     setPage(null);
     void execute("list", async (signal) => {
       const result = parsePage(await api("list", { accountName, locationName, ...(cursor ? { pageToken: cursor } : {}) }, signal), accountName, locationName);
@@ -198,7 +282,7 @@ export function GmbPostManager({ accountName, locationName, locationTitle, delet
   function remove(post: GmbPostSummary) {
     const version = versionKey(post);
     if (!deleteEnabled || busy || needsRefresh || inFlight.current || !approved || selectedVersion !== version ||
-        attempted.has(version) || !canDelete(post) || !post.updatedAt || !page?.items.some((item) => versionKey(item) === version && canDelete(item))) return;
+        fixVersion !== null || attempted.has(version) || !canDelete(post) || !post.updatedAt || !page?.items.some((item) => versionKey(item) === version && canDelete(item))) return;
     const input: GmbPostDeleteInput = { accountName, locationName, postId: post.postId, expectedUpdatedAt: post.updatedAt, confirmed: true };
     setAttempted((previous) => new Set(previous).add(version));
     clearApproval();
@@ -239,7 +323,7 @@ export function GmbPostManager({ accountName, locationName, locationTitle, delet
           <div className="space-y-1">
             <label htmlFor={id + "-filter"} className="block text-sm font-medium">Post status</label>
             <select id={id + "-filter"} className="min-h-11 w-full rounded-lg border bg-card px-3 py-2 text-sm" disabled={busy} value={filter}
-              onChange={(event) => { const value = event.target.value; if (value === "all" || value === "unknown" || Object.hasOwn(states, value)) { setFilter(value as Filter); clearApproval(); } }}>
+              onChange={(event) => { const value = event.target.value; if (value === "all" || value === "unknown" || Object.hasOwn(states, value)) { setFilter(value as Filter); clearApproval(); setFixVersion(null); } }}>
               <option value="all">All statuses</option>
               {Object.entries(states).map(([value, state]) => <option key={value} value={value}>{state.label}</option>)}
               <option value="unknown">Status unavailable</option>
@@ -269,9 +353,11 @@ export function GmbPostManager({ accountName, locationName, locationTitle, delet
                   {post.state === "REJECTED" && <div className="space-y-2 border-t pt-3">
                     <p className="text-xs text-muted-foreground">Review the <a href="https://support.google.com/business/answer/7213077" target="_blank" rel="noopener noreferrer" className="text-primary underline">Google post policies</a> and inspect the full post before deciding whether to revise or delete it.</p>
                     <a href="https://business.google.com/" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-sm font-medium text-primary underline">Check post in Google <ExternalLink className="size-3.5" aria-hidden="true" /></a>
+                    {fixVersion !== version && <button type="button" className={secondaryClass} disabled={busy || needsRefresh || fixVersion !== null || selectedVersion !== null} onClick={() => setFixVersion(version)}><Sparkles className="size-4 text-primary" aria-hidden="true" /> Fix &amp; rewrite</button>}
+                    {fixVersion === version && <PostFixEditor key={version} post={post} busy={busy || needsRefresh} onClose={() => setFixVersion(null)} />}
                     {deleteEnabled && !eligible && <p className="text-xs text-muted-foreground">Deletion is unavailable without a verified post version.</p>}
                     {deleteEnabled && attempted.has(version) && <p className="text-xs text-muted-foreground">Deletion of this version was already attempted. Check the post in Google before taking further action.</p>}
-                    {deleteEnabled && eligible && !attempted.has(version) && !selected && <button type="button" className={secondaryClass} disabled={busy || needsRefresh || selectedVersion !== null} onClick={() => { setSelectedVersion(version); setApproved(false); }}><Trash2 className="size-4 text-destructive" aria-hidden="true" /> Review deletion</button>}
+                    {deleteEnabled && eligible && !attempted.has(version) && !selected && <button type="button" className={secondaryClass} disabled={busy || needsRefresh || selectedVersion !== null || fixVersion !== null} onClick={() => { setSelectedVersion(version); setApproved(false); }}><Trash2 className="size-4 text-destructive" aria-hidden="true" /> Review deletion</button>}
                     {deleteEnabled && eligible && selected && <div className="space-y-3 rounded-lg border border-destructive/40 p-3">
                       <h4 className="text-sm font-semibold">Permanently delete this rejected post?</h4>
                       <p className="break-words text-sm">Business: <strong>{locationTitle}</strong>. Post reference: <span className="break-all">{post.postId}</span>. Its full content and media may not be shown here. Deletion cannot be undone.</p>
