@@ -1,0 +1,418 @@
+"use client";
+
+import * as Sentry from "@sentry/nextjs";
+import { CheckCircle2, ChevronDown, ExternalLink, LoaderCircle, MapPin, Search, ShieldCheck } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { useId, useRef, useState } from "react";
+import type { GmbAuditCheck, GmbAuditResult, GmbCheckStatus, GmbSeverity } from "@/lib/gmb/audit";
+import type { GmbAccount, GmbLocationSummary, GmbPage } from "@/lib/gmb/client";
+
+type ConnectionStatus = "connected" | "disconnected" | "reconnect_required" | "unavailable";
+type Action = "connect" | "accounts" | "locations" | "audit";
+type AuditResponse = { locationName: string; audit: GmbAuditResult; auditedAt: string };
+type PageKind = "accounts" | "locations";
+
+interface GmbDashboardProps {
+  enabled: boolean;
+  connectionStatus: ConnectionStatus;
+  callbackStatus?: string;
+}
+
+const buttonClass = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground transition hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
+const secondaryClass = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border bg-card px-4 py-2.5 text-sm font-medium transition hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
+const selectClass = "min-h-11 w-full appearance-none rounded-lg border bg-card py-2.5 pl-3 pr-9 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-60";
+const ACCOUNT = /^accounts\/[0-9]{1,100}$/;
+const LOCATION = /^locations\/[0-9]{1,100}$/;
+const checkIds = new Set([
+  "business_name", "primary_category", "phone", "website", "address_service_area", "regular_hours",
+  "special_hours", "description", "services", "merchant_voice", "operating_status", "listing_health",
+]);
+const statuses: Record<GmbCheckStatus, { label: string; style: string }> = {
+  pass: { label: "Passed", style: "bg-accent text-accent-foreground" },
+  issue: { label: "Needs fix", style: "bg-destructive/10 text-destructive" },
+  review: { label: "Review", style: "bg-amber-50 text-amber-800" },
+  unknown: { label: "Not verified", style: "bg-muted text-muted-foreground" },
+  not_applicable: { label: "Not applicable", style: "bg-muted text-muted-foreground" },
+};
+const severityOrder: Record<GmbSeverity, number> = { critical: 0, high: 1, medium: 2, low: 3 };
+
+const callbackMessages: Record<string, string> = {
+  connected: "Google Business Profile connected successfully.",
+  already_connected: "Your Google account is already connected.",
+  connection_changed: "Your Google connection changed. Refresh and try again.",
+  denied: "Google permissions were declined. You can connect again when ready.",
+  expired: "The Google connection attempt expired. Please start a new connection.",
+  invalid_request: "The Google connection request could not be verified. Please try again.",
+  sign_in_required: "Sign in again before connecting your Google account.",
+  workspace_required: "Open the dashboard to create your workspace first.",
+  unavailable: "Google Business Profile is currently unavailable.",
+  permission_required: "The required Google permissions were not granted. Connect again and review the permission screen.",
+  retry: "Google could not complete the connection. Please try again.",
+  failed: "The Google connection could not be saved. Please try again.",
+};
+
+class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly code: string | null) {
+    super(message);
+  }
+}
+
+function object(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : null;
+}
+
+function nullableText(value: unknown, max: number): string | null {
+  if (value === null) return null;
+  if (typeof value !== "string" || value.length > max) throw new Error("Invalid GBP response text.");
+  return value;
+}
+
+function parsePage<T>(data: unknown, kind: PageKind, parseItem: (value: unknown) => T): GmbPage<T> {
+  const value = object(data);
+  if (!value || value.kind !== kind || !Array.isArray(value.items) ||
+      value.items.length > (kind === "accounts" ? 20 : 50)) throw new Error("Invalid GBP selection response.");
+  const token = value.nextPageToken;
+  if (token !== null && (typeof token !== "string" || token.length > 4096 || !/^[\x21-\x7e]+$/.test(token))) {
+    throw new Error("Invalid GBP page token.");
+  }
+  return { items: value.items.map(parseItem), nextPageToken: token };
+}
+
+function parseAccount(value: unknown): GmbAccount {
+  const account = object(value);
+  if (!account || typeof account.name !== "string" || !ACCOUNT.test(account.name)) throw new Error("Invalid GBP account.");
+  return {
+    name: account.name,
+    accountName: nullableText(account.accountName, 512),
+    type: nullableText(account.type, 64),
+    role: nullableText(account.role, 64),
+  };
+}
+
+function parseLocation(value: unknown): GmbLocationSummary {
+  const location = object(value);
+  if (!location || typeof location.name !== "string" || !LOCATION.test(location.name)) throw new Error("Invalid GBP location.");
+  return { name: location.name, title: nullableText(location.title, 512) };
+}
+
+function parseCheck(value: unknown): GmbAuditCheck {
+  const check = object(value);
+  if (!check || typeof check.id !== "string" || !checkIds.has(check.id) ||
+      typeof check.label !== "string" || check.label.length > 100 ||
+      typeof check.status !== "string" || !Object.hasOwn(statuses, check.status) ||
+      typeof check.weight !== "number" || !Number.isInteger(check.weight) || check.weight <= 0 || check.weight > 100 ||
+      typeof check.evidence !== "string" || check.evidence.length > 1000 ||
+      (check.severity !== null && (typeof check.severity !== "string" || !Object.hasOwn(severityOrder, check.severity)))) {
+    throw new Error("Invalid GBP audit check.");
+  }
+  return {
+    id: check.id as GmbAuditCheck["id"],
+    label: check.label,
+    status: check.status as GmbCheckStatus,
+    weight: check.weight,
+    evidence: check.evidence,
+    severity: check.severity as GmbSeverity | null,
+    fix: nullableText(check.fix, 2000),
+  };
+}
+
+function integer(value: unknown, max: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > max) throw new Error("Invalid GBP audit metric.");
+  return value;
+}
+
+function parseAudit(data: unknown, expectedName: string): AuditResponse {
+  const value = object(data);
+  const audit = object(value?.audit);
+  if (!value || value.locationName !== expectedName || typeof value.auditedAt !== "string" ||
+      !Number.isFinite(Date.parse(value.auditedAt)) || !audit || audit.version !== 1 ||
+      audit.totalChecks !== 12 || !Array.isArray(audit.checks) || audit.checks.length !== 12) {
+    throw new Error("Invalid GBP audit response.");
+  }
+  const checks = audit.checks.map(parseCheck);
+  const count = (status: GmbCheckStatus) => checks.filter((check) => check.status === status).length;
+  if (new Set(checks.map((check) => check.id)).size !== 12 || checks.reduce((sum, check) => sum + check.weight, 0) !== 100) {
+    throw new Error("Invalid GBP audit checks.");
+  }
+  const issues = checks.filter((check) => check.status === "issue" || check.status === "review").sort((a, b) =>
+    Number(a.status === "review") - Number(b.status === "review") ||
+    severityOrder[a.severity ?? "low"] - severityOrder[b.severity ?? "low"] || b.weight - a.weight);
+  return {
+    locationName: expectedName,
+    auditedAt: value.auditedAt,
+    audit: {
+      version: 1,
+      score: audit.score === null ? null : integer(audit.score, 100),
+      coveragePercent: integer(audit.coveragePercent, 100),
+      assessedChecks: count("pass") + count("issue"),
+      totalChecks: 12,
+      passedChecks: count("pass"),
+      issueCount: count("issue"),
+      reviewCount: count("review"),
+      unknownCount: count("unknown"),
+      notApplicableCount: count("not_applicable"),
+      checks,
+      issues,
+    },
+  };
+}
+
+function mergeItems<T extends { name: string }>(previous: T[], next: T[]): T[] {
+  return [...new Map([...previous, ...next].map((item) => [item.name, item])).values()].slice(0, 1000);
+}
+
+async function post(path: string, body: Record<string, unknown> | null, signal: AbortSignal): Promise<unknown> {
+  const response = await fetch(path, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    ...(body === null ? {} : { body: JSON.stringify(body) }),
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  });
+  let data: unknown = null;
+  try { data = await response.json(); } catch { data = null; }
+  if (!response.ok) {
+    const error = object(data);
+    const message = typeof error?.error === "string" && error.error.length <= 300
+      ? error.error : "The request could not be completed. Try again later.";
+    throw new ApiError(message, response.status, typeof error?.code === "string" ? error.code : null);
+  }
+  if (data === null) throw new Error("Invalid GBP response.");
+  return data;
+}
+
+function Score({ audit }: { audit: GmbAuditResult }) {
+  return (
+    <div className="grid gap-3 sm:grid-cols-3">
+      <div className="rounded-xl border bg-background p-4">
+        <p className="text-sm font-medium text-muted-foreground">Profile health</p>
+        <p className="mt-2 text-3xl font-semibold tabular-nums">{audit.score ?? "—"}{audit.score !== null && <span className="text-base font-normal text-muted-foreground"> / 100</span>}</p>
+        {audit.score !== null && <div role="progressbar" aria-label="Profile health score" aria-valuemin={0} aria-valuemax={100} aria-valuenow={audit.score} className="mt-3 h-2 overflow-hidden rounded-full bg-muted"><div className={`h-full rounded-full ${audit.score >= 80 ? "bg-primary" : audit.score >= 50 ? "bg-amber-500" : "bg-destructive"}`} style={{ width: `${audit.score}%` }} /></div>}
+        {audit.score === null && <p className="mt-2 text-xs text-muted-foreground">Not enough verified information to score.</p>}
+      </div>
+      <div className="rounded-xl border bg-background p-4">
+        <p className="text-sm font-medium text-muted-foreground">Data coverage</p>
+        <p className="mt-2 text-3xl font-semibold tabular-nums">{audit.coveragePercent}%</p>
+        <p className="mt-2 text-xs text-muted-foreground">{audit.assessedChecks} of 12 checks scored</p>
+      </div>
+      <div className="rounded-xl border bg-background p-4">
+        <p className="text-sm font-medium text-muted-foreground">Needs attention</p>
+        <p className="mt-2 text-3xl font-semibold tabular-nums">{audit.issueCount + audit.reviewCount}</p>
+        <p className="mt-2 text-xs text-muted-foreground">{audit.issueCount} fixes · {audit.reviewCount} reviews</p>
+      </div>
+    </div>
+  );
+}
+
+export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbDashboardProps) {
+  const router = useRouter();
+  const accountId = useId();
+  const locationId = useId();
+  const inFlight = useRef(false);
+  const [override, setOverride] = useState<ConnectionStatus | null>(null);
+  const status = override ?? connectionStatus;
+  const [pending, setPending] = useState<Action | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [accounts, setAccounts] = useState<GmbAccount[]>([]);
+  const [locations, setLocations] = useState<GmbLocationSummary[]>([]);
+  const [accountsLoaded, setAccountsLoaded] = useState(false);
+  const [locationsLoaded, setLocationsLoaded] = useState(false);
+  const [accountName, setAccountName] = useState("");
+  const [locationName, setLocationName] = useState("");
+  const [accountCursor, setAccountCursor] = useState<string | null>(null);
+  const [locationCursor, setLocationCursor] = useState<string | null>(null);
+  const [result, setResult] = useState<AuditResponse | null>(null);
+  const [showAll, setShowAll] = useState(false);
+
+  function clearLocations() {
+    setLocations([]);
+    setLocationsLoaded(false);
+    setLocationName("");
+    setLocationCursor(null);
+    setResult(null);
+    setShowAll(false);
+  }
+
+  function clearSelections() {
+    setAccounts([]);
+    setAccountsLoaded(false);
+    setAccountName("");
+    setAccountCursor(null);
+    clearLocations();
+  }
+
+  async function execute(action: Action, job: (signal: AbortSignal) => Promise<void>) {
+    if (!enabled || inFlight.current) return;
+    inFlight.current = true;
+    setPending(action);
+    setError(null);
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 32000);
+    try {
+      await job(controller.signal);
+    } catch (failure) {
+      if (failure instanceof ApiError) {
+        if (failure.status === 401) {
+          clearSelections();
+          router.push("/login");
+          return;
+        }
+        if (failure.code === "connection_required" || failure.code === "reconnect_required" || failure.code === "connection_changed") {
+          clearSelections();
+          setOverride(failure.code === "reconnect_required" ? "reconnect_required" : "unavailable");
+          router.refresh();
+        }
+        setError(failure.message);
+      } else if (controller.signal.aborted) {
+        setError("The request timed out. Please try again.");
+      } else {
+        Sentry.captureException(new Error("GBP dashboard request failed."));
+        setError("Unable to complete the request. Please try again.");
+      }
+    } finally {
+      window.clearTimeout(timeout);
+      inFlight.current = false;
+      setPending(null);
+    }
+  }
+
+  function connect() {
+    if (status !== "disconnected" && status !== "reconnect_required") return;
+    void execute("connect", async (signal) => {
+      const data = object(await post("/api/gmb/oauth/connect", null, signal));
+      if (typeof data?.authorizationUrl !== "string") throw new Error("Invalid Google authorization response.");
+      const target = new URL(data.authorizationUrl);
+      if (target.origin !== "https://accounts.google.com" || target.pathname !== "/o/oauth2/v2/auth" ||
+          target.username || target.password || target.hash) throw new Error("Invalid Google authorization URL.");
+      window.location.assign(target.href);
+    });
+  }
+
+  function loadAccounts(append = false) {
+    if (status !== "connected" || (append && !accountCursor)) return;
+    void execute("accounts", async (signal) => {
+      const page = parsePage(await post("/api/gmb/locations", { kind: "accounts", ...(append ? { pageToken: accountCursor } : {}) }, signal), "accounts", parseAccount);
+      setAccounts((previous) => mergeItems(append ? previous : [], page.items));
+      setAccountCursor(page.nextPageToken);
+      setAccountsLoaded(true);
+      if (!append || accounts.length === 0) {
+        setAccountName(page.items[0]?.name ?? "");
+        clearLocations();
+      }
+    });
+  }
+
+  function loadLocations(append = false) {
+    if (status !== "connected" || !ACCOUNT.test(accountName) || (append && !locationCursor)) return;
+    void execute("locations", async (signal) => {
+      const page = parsePage(await post("/api/gmb/locations", { kind: "locations", accountName, ...(append ? { pageToken: locationCursor } : {}) }, signal), "locations", parseLocation);
+      setLocations((previous) => mergeItems(append ? previous : [], page.items));
+      setLocationCursor(page.nextPageToken);
+      setLocationsLoaded(true);
+      if (!append || locations.length === 0) {
+        setLocationName(page.items[0]?.name ?? "");
+        setResult(null);
+        setShowAll(false);
+      }
+    });
+  }
+
+  function runAudit() {
+    if (status !== "connected" || !LOCATION.test(locationName) || !locations.some((location) => location.name === locationName)) return;
+    setResult(null);
+    setShowAll(false);
+    void execute("audit", async (signal) => {
+      setResult(parseAudit(await post("/api/gmb/audit", { locationName }, signal), locationName));
+    });
+  }
+
+  const busy = pending !== null;
+  const notice = callbackStatus && Object.hasOwn(callbackMessages, callbackStatus) ? callbackMessages[callbackStatus] : null;
+  const selectedLocation = locations.find((location) => location.name === locationName);
+
+  return (
+    <section aria-labelledby="gmb-dashboard-title" aria-busy={busy} className="min-w-0 rounded-xl border bg-card p-5 sm:p-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex min-w-0 items-start gap-3">
+          <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-accent text-primary"><MapPin className="size-5" aria-hidden="true" /></div>
+          <div className="min-w-0">
+            <h2 id="gmb-dashboard-title" className="text-lg font-semibold">Google Business Profile</h2>
+            <p className="mt-1 text-sm text-muted-foreground">Audit an authorized business listing and see what to improve.</p>
+          </div>
+        </div>
+        {enabled && status === "connected" && <span className="inline-flex items-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-xs font-semibold text-accent-foreground"><ShieldCheck className="size-4" aria-hidden="true" /> Connected</span>}
+      </div>
+
+      {notice && <p role="status" className="mt-4 rounded-lg border bg-background p-3 text-sm">{notice}</p>}
+      {error && <p role="alert" className="mt-4 break-words rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">{error}</p>}
+
+      {!enabled ? <p className="mt-5 rounded-lg bg-muted p-4 text-sm text-muted-foreground">Google Business Profile integration is not enabled yet.</p> :
+        status === "unavailable" ? <div className="mt-5 space-y-3"><p className="text-sm text-muted-foreground">Connection status is unavailable. Reload to check your Google connection.</p><button type="button" className={secondaryClass} onClick={() => { clearSelections(); setOverride(null); setError(null); router.refresh(); }}>Refresh connection status</button></div> :
+        status !== "connected" ? (
+          <div className="mt-5 rounded-xl border bg-background p-4">
+            <p className="text-sm font-medium">{status === "reconnect_required" ? "Reconnect your Google account" : "Connect your Google account"}</p>
+            <p className="mt-2 text-sm text-muted-foreground">Choose the Google account you use to manage your Business Profile. RankPulse will request permission to access the listings you manage. This audit does not edit your profile.</p>
+            <button type="button" onClick={connect} disabled={busy} className={`mt-4 w-full sm:w-auto ${buttonClass}`}>{pending === "connect" ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <ExternalLink className="size-4" aria-hidden="true" />}{status === "reconnect_required" ? "Reconnect Google" : "Connect Google"}</button>
+          </div>
+        ) : (
+          <div className="mt-5 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-sm font-medium">Choose your business</p>
+              <button type="button" className={secondaryClass} disabled={busy} onClick={() => loadAccounts()}>{pending === "accounts" && <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />}{accountsLoaded ? "Reload accounts" : "Load Google accounts"}</button>
+            </div>
+            {accountsLoaded && accounts.length === 0 && <p role="status" className="text-sm text-muted-foreground">{accountCursor ? "No accounts were returned on this page." : "No accounts were found for this Google connection."}</p>}
+            {accountCursor && accounts.length === 0 && <button type="button" className={secondaryClass} disabled={busy} onClick={() => loadAccounts(true)}>More accounts</button>}
+            {accounts.length > 0 && (
+              <div className="space-y-3">
+                <label className="block text-sm font-medium" htmlFor={accountId}>Google Business account</label>
+                <div className="relative"><select id={accountId} value={accountName} disabled={busy} className={selectClass} onChange={(event) => { setAccountName(event.target.value); clearLocations(); setError(null); }}>
+                  <option value="">Choose an account</option>
+                  {accounts.map((account) => <option key={account.name} value={account.name}>{account.accountName || account.name}{account.type ? ` · ${account.type.replaceAll("_", " ").toLowerCase()}` : ""}</option>)}
+                </select><ChevronDown className="pointer-events-none absolute right-3 top-3.5 size-4 text-muted-foreground" aria-hidden="true" /></div>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className={secondaryClass} disabled={busy || !accountName} onClick={() => loadLocations()}>{pending === "locations" && <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />} {locationsLoaded ? "Reload locations" : "Load locations"}</button>
+                  {accountCursor && accounts.length < 1000 && <button type="button" className={secondaryClass} disabled={busy} onClick={() => loadAccounts(true)}>More accounts</button>}
+                </div>
+              </div>
+            )}
+            {locationsLoaded && locations.length === 0 && <p role="status" className="text-sm text-muted-foreground">{locationCursor ? "No locations were returned on this page." : "No business locations were found in this account."}</p>}
+            {locationCursor && locations.length === 0 && <button type="button" disabled={busy} className={secondaryClass} onClick={() => loadLocations(true)}>More locations</button>}
+            {(accountCursor && accounts.length >= 1000 || locationCursor && locations.length >= 1000) && <p className="text-xs text-muted-foreground">The selection list is limited to 1,000 entries per account or result type.</p>}
+            {locations.length > 0 && (
+              <div className="space-y-3">
+                <label className="block text-sm font-medium" htmlFor={locationId}>Business location</label>
+                <div className="relative"><select id={locationId} value={locationName} disabled={busy} className={selectClass} onChange={(event) => { setLocationName(event.target.value); setResult(null); setShowAll(false); setError(null); }}>
+                  <option value="">Choose a location</option>
+                  {locations.map((location) => <option key={location.name} value={location.name}>{location.title || location.name}</option>)}
+                </select><ChevronDown className="pointer-events-none absolute right-3 top-3.5 size-4 text-muted-foreground" aria-hidden="true" /></div>
+                {locationCursor && locations.length < 1000 && <button type="button" disabled={busy} className={secondaryClass} onClick={() => loadLocations(true)}>More locations</button>}
+                <button type="button" disabled={busy || !locationName} onClick={runAudit} className={`w-full sm:w-auto ${buttonClass}`}>{pending === "audit" ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <Search className="size-4" aria-hidden="true" />} {pending === "audit" ? "Auditing profile…" : "Run 12-point audit"}</button>
+              </div>
+            )}
+            {result && (
+              <div className="space-y-4 border-t pt-5" aria-live="polite">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0"><h3 className="text-base font-semibold">Audit results</h3><p className="mt-1 break-words text-sm text-muted-foreground">{selectedLocation?.title ?? "Selected business"}</p></div>
+                  <time dateTime={result.auditedAt} className="text-xs text-muted-foreground">{new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata" }).format(new Date(result.auditedAt))} IST</time>
+                </div>
+                <Score audit={result.audit} />
+                <p className="text-xs text-muted-foreground">RankPulse scores only assessed checks. Coverage shows how much could be assessed; this is not a Google Maps ranking or guarantee.</p>
+                <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="font-semibold text-sm">{showAll ? "All 12 checks" : "Recommended improvements"}</h4><button type="button" className={secondaryClass} onClick={() => setShowAll(!showAll)}>{showAll ? "Show improvements" : "Show all checks"}</button></div>
+                {!showAll && result.audit.issues.length === 0 && <p className="flex items-start gap-2 rounded-lg bg-accent p-3 text-sm text-accent-foreground"><CheckCircle2 className="size-5 shrink-0" aria-hidden="true" />No fixes or review items were identified in the assessed data. Check coverage before drawing conclusions.</p>}
+                <ul className="divide-y rounded-xl border px-4">
+                  {(showAll ? result.audit.checks : result.audit.issues).map((check) => <li key={check.id} className="space-y-2 py-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2"><h5 className="text-sm font-semibold">{check.label}</h5><span className={`rounded-full px-2.5 py-1 text-xs font-medium ${statuses[check.status].style}`}>{statuses[check.status].label}{check.severity ? ` · ${check.severity}` : ""}</span></div>
+                    <p className="text-sm text-muted-foreground">{check.evidence}</p>
+                    {check.fix && <p className="break-words text-sm"><span className="font-medium">Recommended action: </span>{check.fix}</p>}
+                  </li>)}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
+    </section>
+  );
+}
