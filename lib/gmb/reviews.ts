@@ -193,3 +193,137 @@ export async function listGmbReviews(
     throw safe;
   }
 }
+
+export type GmbReviewPublishErrorCode = "consent_required" | "review_changed" | "already_replied" | "connection_changed" | "publish_unconfirmed";
+
+export class GmbReviewPublishError extends Error {
+  constructor(public readonly code: GmbReviewPublishErrorCode) {
+    super(`GBP review publish: ${code}`);
+    this.name = "GmbReviewPublishError";
+  }
+}
+
+export interface GmbReviewPublishInput {
+  accountName: string;
+  locationName: string;
+  reviewId: string;
+  expectedUpdatedAt: string;
+  approvedReply: string;
+  confirmed: true;
+}
+
+export interface GmbPublishedReply {
+  reviewId: string;
+  comment: string;
+  updatedAt: string;
+}
+
+function validatePublishInput(accessToken: string, input: GmbReviewPublishInput): void {
+  if (process.env.GMB_ENABLED !== "true" || process.env.GMB_REPLY_PUBLISH_ENABLED !== "true") {
+    throw new GmbApiError("disabled");
+  }
+  if (!input || input.confirmed !== true) throw new GmbReviewPublishError("consent_required");
+  if (typeof accessToken !== "string" || !/^[\x21-\x7e]{1,4096}$/.test(accessToken) ||
+      typeof input.accountName !== "string" || !ACCOUNT_NAME.test(input.accountName) ||
+      typeof input.locationName !== "string" || !LOCATION_NAME.test(input.locationName) ||
+      typeof input.reviewId !== "string" || !REVIEW_ID.test(input.reviewId) ||
+      typeof input.expectedUpdatedAt !== "string" || input.expectedUpdatedAt.length > 40 ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(input.expectedUpdatedAt) ||
+      !Number.isFinite(Date.parse(input.expectedUpdatedAt)) ||
+      typeof input.approvedReply !== "string" || !input.approvedReply.trim() ||
+      input.approvedReply !== input.approvedReply.trim() || input.approvedReply.length > 600 ||
+      Buffer.byteLength(input.approvedReply, "utf8") > 4096 ||
+      /[<>\x00-\x09\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]|(?:https?:\/\/|www\.|mailto:|javascript:|data:)/i.test(input.approvedReply)) {
+    throw new GmbApiError("invalid_input");
+  }
+}
+
+async function reviewRequest(
+  url: string,
+  accessToken: string,
+  method: "GET" | "PUT",
+  comment?: string,
+): Promise<unknown> {
+  const timeout = AbortSignal.timeout(TIMEOUT_MS);
+  try {
+    const response = await fetch(url, {
+      method,
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: "application/json",
+        ...(method === "PUT" ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(method === "PUT" ? { body: JSON.stringify({ comment }) } : {}),
+      signal: timeout,
+      cache: "no-store",
+      redirect: "error",
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      if (response.status === 401) throw new GmbApiError("unauthorized");
+      if (response.status === 403) throw new GmbApiError("forbidden");
+      if (response.status === 404) throw new GmbApiError("not_found");
+      if (response.status === 429) {
+        const retry = response.headers.get("retry-after");
+        const seconds = retry && /^\d{1,6}$/.test(retry) ? Number(retry) : 60;
+        throw new GmbApiError("rate_limit", Math.max(1, Math.min(seconds, 3600)));
+      }
+      throw new GmbApiError("provider_error");
+    }
+    return await boundedJson(response);
+  } catch (error) {
+    const safe = timeout.aborted ? new GmbApiError("timeout") :
+      error instanceof GmbApiError ? error : new GmbApiError("provider_error");
+    if (method === "PUT" && (safe.code === "timeout" || safe.code === "provider_error" || safe.code === "invalid_response")) {
+      Sentry.captureException(new Error("GBP review publish outcome unconfirmed."));
+      throw new GmbReviewPublishError("publish_unconfirmed");
+    }
+    if (safe.code === "provider_error" || safe.code === "invalid_response") {
+      Sentry.captureException(new Error(`GBP review preflight: ${safe.code}`));
+    }
+    throw safe;
+  }
+}
+
+export async function publishGmbReviewReply(
+  accessToken: string,
+  input: GmbReviewPublishInput,
+  authorizeBeforeWrite: () => Promise<boolean>,
+): Promise<GmbPublishedReply> {
+  validatePublishInput(accessToken, input);
+  const { accountName, locationName, reviewId, expectedUpdatedAt, approvedReply } = input;
+  const parent = `${accountName}/${locationName}`;
+  const url = `${REVIEWS_API}/${parent}/reviews/${encodeURIComponent(reviewId)}`;
+
+  return Sentry.withScope(async (scope) => {
+    scope.addEventProcessor((event) => {
+      delete event.request;
+      delete event.breadcrumbs;
+      delete event.extra;
+      delete event.user;
+      return event;
+    });
+
+    const review = parseReview(await reviewRequest(url, accessToken, "GET"), parent);
+    if (review.reviewId !== reviewId) throw new GmbApiError("invalid_response");
+    if (review.reply !== null) throw new GmbReviewPublishError("already_replied");
+    if (review.updatedAt !== expectedUpdatedAt) throw new GmbReviewPublishError("review_changed");
+
+    if (typeof authorizeBeforeWrite !== "function" || await authorizeBeforeWrite() !== true) {
+      throw new GmbReviewPublishError("connection_changed");
+    }
+    if (process.env.GMB_ENABLED !== "true" || process.env.GMB_REPLY_PUBLISH_ENABLED !== "true") {
+      throw new GmbApiError("disabled");
+    }
+
+    const raw = await reviewRequest(`${url}/reply`, accessToken, "PUT", approvedReply);
+    try {
+      const reply = record(raw);
+      if (reply.comment !== approvedReply) invalidResponse();
+      return { reviewId, comment: approvedReply, updatedAt: timestamp(reply.updateTime) };
+    } catch {
+      Sentry.captureException(new Error("GBP review publish response could not be confirmed."));
+      throw new GmbReviewPublishError("publish_unconfirmed");
+    }
+  });
+}
