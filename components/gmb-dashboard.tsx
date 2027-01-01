@@ -7,6 +7,7 @@ import { useId, useRef, useState } from "react";
 import { GmbPostScheduler } from "@/components/gmb-post-scheduler";
 import { GmbPostManager } from "@/components/gmb-post-manager";
 import { GmbPerformanceReport } from "@/components/gmb-performance-report";
+import { GmbLocationDirectory } from "@/components/gmb-location-directory";
 import type { GmbAuditCheck, GmbAuditResult, GmbCheckStatus, GmbSeverity } from "@/lib/gmb/audit";
 import type { GmbAccount, GmbLocationSummary, GmbPage } from "@/lib/gmb/client";
 import type { GmbFixDraft, GmbFixField } from "@/lib/gmb/fix-draft";
@@ -498,6 +499,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
   const [locations, setLocations] = useState<GmbLocationSummary[]>([]);
   const [accountsLoaded, setAccountsLoaded] = useState(false);
   const [locationsLoaded, setLocationsLoaded] = useState(false);
+  const [locationDirectoryVersion, setLocationDirectoryVersion] = useState(0);
   const [accountName, setAccountName] = useState("");
   const [locationName, setLocationName] = useState("");
   const [accountCursor, setAccountCursor] = useState<string | null>(null);
@@ -669,13 +671,26 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
     });
   }
 
+  function selectLocation(next: string) {
+    if (status !== "connected" || !enabled || confirmDisconnect || inFlight.current || schedulerInFlight.current ||
+        postManagerInFlight.current || performanceInFlight.current || !LOCATION.test(next) || next === locationName ||
+        !locations.some((location) => location.name === next)) return;
+    setLocationName(next);
+    setResult(null);
+    setShowAll(false);
+    clearDrafts();
+    clearReviews();
+    setError(null);
+  }
+
   function loadLocations(append = false) {
-    if (status !== "connected" || !ACCOUNT.test(accountName) || (append && !locationCursor)) return;
+    if (status !== "connected" || !ACCOUNT.test(accountName) || (append && (!locationCursor || locations.length >= 1000))) return;
     void execute("locations", async (signal) => {
       const page = parsePage(await post("/api/gmb/locations", { kind: "locations", accountName, ...(append ? { pageToken: locationCursor } : {}) }, signal), "locations", parseLocation);
       setLocations((previous) => mergeItems(append ? previous : [], page.items));
       setLocationCursor(page.nextPageToken);
       setLocationsLoaded(true);
+      if (!append) setLocationDirectoryVersion((version) => version + 1);
       if (!append || locations.length === 0) {
         setLocationName(page.items[0]?.name ?? "");
         setResult(null);
@@ -930,7 +945,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
           <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-accent text-primary"><MapPin className="size-5" aria-hidden="true" /></div>
           <div className="min-w-0">
             <h2 id="gmb-dashboard-title" className="text-lg font-semibold">Google Business Profile</h2>
-            <p className="mt-1 text-sm text-muted-foreground">Audit an authorized business listing and see what to improve.</p>
+            <p className="mt-1 text-sm text-muted-foreground">Manage your authorized business locations, audits, reviews, posts and reports.</p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -966,7 +981,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
         ) : (
           <div className="mt-5 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <p className="text-sm font-medium">Choose your business</p>
+              <p className="text-sm font-medium">Choose your business account</p>
               <button type="button" className={secondaryClass} disabled={busy} onClick={() => loadAccounts()}>{pending === "accounts" && <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />}{accountsLoaded ? "Reload accounts" : "Load Google accounts"}</button>
             </div>
             {accountsLoaded && accounts.length === 0 && <p role="status" className="text-sm text-muted-foreground">{accountCursor ? "No accounts were returned on this page." : "No accounts were found for this Google connection."}</p>}
@@ -984,19 +999,21 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
                 </div>
               </div>
             )}
-            {locationsLoaded && locations.length === 0 && <p role="status" className="text-sm text-muted-foreground">{locationCursor ? "No locations were returned on this page." : "No business locations were found in this account."}</p>}
-            {locationCursor && locations.length === 0 && <button type="button" disabled={busy} className={secondaryClass} onClick={() => loadLocations(true)}>More locations</button>}
-            {(accountCursor && accounts.length >= 1000 || locationCursor && locations.length >= 1000) && <p className="text-xs text-muted-foreground">The selection list is limited to 1,000 entries per account or result type.</p>}
-            {locations.length > 0 && (
-              <div className="space-y-3">
-                <label className="block text-sm font-medium" htmlFor={locationId}>Business location</label>
-                <div className="relative"><select id={locationId} value={locationName} disabled={busy} className={selectClass} onChange={(event) => { setLocationName(event.target.value); setResult(null); setShowAll(false); clearDrafts(); clearReviews(); setError(null); }}>
-                  <option value="">Choose a location</option>
-                  {locations.map((location) => <option key={location.name} value={location.name}>{location.title || location.name}</option>)}
-                </select><ChevronDown className="pointer-events-none absolute right-3 top-3.5 size-4 text-muted-foreground" aria-hidden="true" /></div>
-                {locationCursor && locations.length < 1000 && <button type="button" disabled={busy} className={secondaryClass} onClick={() => loadLocations(true)}>More locations</button>}
-                <button type="button" disabled={busy || !locationName} onClick={runAudit} className={`w-full sm:w-auto ${buttonClass}`}>{pending === "audit" ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <Search className="size-4" aria-hidden="true" />} {pending === "audit" ? "Auditing profile…" : "Run 12-point audit"}</button>
-              </div>
+            {accountCursor && accounts.length >= 1000 && <p className="text-xs text-muted-foreground">The account selection list is limited to 1,000 entries.</p>}
+            {ACCOUNT.test(accountName) && (locationsLoaded || pending === "locations") && (
+              <GmbLocationDirectory
+                key={accountName + ":" + locationDirectoryVersion}
+                locations={locations}
+                selectedLocationName={locationName}
+                hasMore={locationCursor !== null}
+                loading={pending === "locations"}
+                disabled={busy || confirmDisconnect}
+                onSelect={selectLocation}
+                onLoadMore={() => loadLocations(true)}
+              />
+            )}
+            {selectedLocation && (
+              <button type="button" disabled={busy} onClick={runAudit} className={`w-full sm:w-auto ${buttonClass}`}>{pending === "audit" ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <Search className="size-4" aria-hidden="true" />} {pending === "audit" ? "Auditing profile…" : "Run 12-point audit"}</button>
             )}
             {selectedLocation && ACCOUNT.test(accountName) && LOCATION.test(locationName) && (
               <GmbPerformanceReport
