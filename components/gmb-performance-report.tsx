@@ -1,7 +1,7 @@
 "use client";
 
 import * as Sentry from "@sentry/nextjs";
-import { ChartNoAxesCombined, LoaderCircle } from "lucide-react";
+import { ChartNoAxesCombined, Download, LoaderCircle } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { GmbMonthlyPerformance } from "@/components/gmb-monthly-performance";
 import type { MonthlyPerformanceComparison } from "@/lib/gmb/monthly-performance";
@@ -15,6 +15,7 @@ type Props = {
 };
 
 type ReportResponse = { report: MonthlyPerformanceComparison; fetchedAt: string };
+type ReportAction = "generate" | "download";
 
 type ActiveRequest = {
   controller: AbortController;
@@ -23,10 +24,14 @@ type ActiveRequest = {
 
 const LOCATION = /^locations\/[0-9]{1,100}$/;
 const TIMEOUT_MS = 50_000;
+const PDF_TIMEOUT_MS = 95_000;
+const MAX_PDF_BYTES = 2 * 1024 * 1024;
 const MONTH_COUNT = 12;
 const monthFormat = new Intl.DateTimeFormat("en-IN", { month: "long", year: "numeric", timeZone: "UTC" });
 const fetchedFormat = new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata" });
 const buttonClass = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
+
+const secondaryClass = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border bg-card px-4 py-2.5 text-sm font-semibold hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
 
 const connectionCodes = new Set(["connection_required", "connection_changed", "reconnect_required", "authorization_failed"]);
 
@@ -63,7 +68,9 @@ function parseResponse(data: unknown, locationName: string, month: string): Repo
   return { report: report as unknown as MonthlyPerformanceComparison, fetchedAt: root.fetchedAt };
 }
 
-function errorMessage(error: ApiError): string {
+function errorMessage(error: ApiError, action: ReportAction): string {
+  if (action === "download" && error.code === "pdf_failed") return "The PDF could not be rendered. Try again.";
+  if (action === "download" && error.status === 413) return "The PDF exceeds the export size limit.";
   if (connectionCodes.has(error.code)) return "Your Google connection needs attention. Reconnect your profile and try again.";
   if (error.status === 401) return "Sign in again to generate a report.";
   if (error.status === 404) return "Google performance data is unavailable for this location. Check its permissions and API configuration.";
@@ -71,7 +78,59 @@ function errorMessage(error: ApiError): string {
   if (error.status === 504) return "Google took too long to respond. Try again.";
   if (error.status === 503) return "Google Business Profile reporting is temporarily unavailable.";
   if (error.status === 400) return "Choose a valid completed month and location.";
-  return "Unable to generate the monthly report. Please try again.";
+  return action === "download" ? "Unable to download the PDF. Please try again." : "Unable to generate the monthly report. Please try again.";
+}
+
+async function readPdf(response: Response): Promise<Blob> {
+  if (response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !== "application/pdf" ||
+      Number(response.headers.get("content-length")) > MAX_PDF_BYTES || !response.body) {
+    throw new Error("Invalid PDF response.");
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_PDF_BYTES) {
+        await reader.cancel();
+        throw new Error("PDF response is too large.");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  if (bytes.length < 8 || new TextDecoder().decode(bytes.subarray(0, 5)) !== "%PDF-") {
+    throw new Error("Invalid PDF response.");
+  }
+
+  return new Blob([bytes], { type: "application/pdf" });
+}
+
+function savePdf(blob: Blob, locationName: string, month: string) {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  try {
+    anchor.href = url;
+    anchor.download = "rankpulse-gbp-" + locationName.slice("locations/".length) + "-" + month + ".pdf";
+    anchor.style.display = "none";
+    document.body.appendChild(anchor);
+    anchor.click();
+  } finally {
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
 }
 
 function ReportControls({ locationName, locationTitle, disabled = false, onBusyChange, onConnectionChanged }: Props) {
@@ -80,7 +139,8 @@ function ReportControls({ locationName, locationTitle, disabled = false, onBusyC
   const [months] = useState(() => completedMonths(new Date()));
   const [month, setMonth] = useState(months[0].value);
   const [result, setResult] = useState<ReportResponse | null>(null);
-  const [pending, setPending] = useState(false);
+  const [pending, setPending] = useState<ReportAction | null>(null);
+  const [downloadNotice, setDownloadNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const active = useRef<ActiveRequest | null>(null);
   const validMonth = months.some((option) => option.value === month);
@@ -96,19 +156,21 @@ function ReportControls({ locationName, locationTitle, disabled = false, onBusyC
     };
   }, []);
 
-  async function generate() {
-    if (disabled || active.current || !validMonth || !LOCATION.test(locationName)) return;
+  async function execute(action: ReportAction) {
+    if (disabled || active.current || !validMonth || !LOCATION.test(locationName) ||
+        (action === "download" && (!result || result.report.current.month !== month))) return;
     const controller = new AbortController();
     const request = { controller, release: () => onBusyChange?.(false) };
     active.current = request;
     onBusyChange?.(true);
-    setPending(true);
+    setPending(action);
     setError(null);
-    setResult(null);
-    const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    setDownloadNotice(false);
+    if (action === "generate") setResult(null);
+    const timeout = setTimeout(() => controller.abort(), action === "download" ? PDF_TIMEOUT_MS : TIMEOUT_MS);
 
     try {
-      const response = await fetch("/api/gmb/performance", {
+      const response = await fetch(action === "download" ? "/api/gmb/performance/pdf" : "/api/gmb/performance", {
         method: "POST",
         credentials: "same-origin",
         cache: "no-store",
@@ -129,25 +191,34 @@ function ReportControls({ locationName, locationTitle, disabled = false, onBusyC
         throw new ApiError(response.status, code);
       }
 
-      const next = parseResponse(await response.json(), locationName, month);
-      if (controller.signal.aborted) throw new Error("Monthly report timed out.");
-      if (active.current === request) setResult(next);
+      if (action === "download") {
+        const pdf = await readPdf(response);
+        if (controller.signal.aborted) throw new Error("Monthly report timed out.");
+        if (active.current === request) {
+          savePdf(pdf, locationName, month);
+          setDownloadNotice(true);
+        }
+      } else {
+        const next = parseResponse(await response.json(), locationName, month);
+        if (controller.signal.aborted) throw new Error("Monthly report timed out.");
+        if (active.current === request) setResult(next);
+      }
     } catch (failure) {
       if (active.current !== request) return;
       if (controller.signal.aborted) {
-        setError("The report took too long to generate. Try again.");
+        setError(action === "download" ? "The PDF export timed out. Try again." : "The report took too long to generate. Try again.");
       } else if (failure instanceof ApiError) {
-        setError(errorMessage(failure));
+        setError(errorMessage(failure, action));
         if (connectionCodes.has(failure.code)) onConnectionChanged?.();
       } else {
-        Sentry.captureException(new Error("GBP monthly report could not be loaded."));
-        setError("Unable to generate the monthly report. Please try again.");
+        Sentry.captureException(new Error(action === "download" ? "GBP PDF download failed." : "GBP monthly report could not be loaded."));
+        setError(action === "download" ? "Unable to download the PDF. Please try again." : "Unable to generate the monthly report. Please try again.");
       }
     } finally {
       clearTimeout(timeout);
       if (active.current === request) {
         active.current = null;
-        setPending(false);
+        setPending(null);
         request.release();
       }
     }
@@ -165,27 +236,37 @@ function ReportControls({ locationName, locationTitle, disabled = false, onBusyC
           <select
             id={monthId}
             value={month}
-            disabled={disabled || pending}
+            disabled={disabled || pending !== null}
             onChange={(event) => {
               setMonth(event.target.value);
               setResult(null);
               setError(null);
+              setDownloadNotice(false);
             }}
             className="min-h-11 w-full rounded-lg border bg-card px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-60"
           >
             {months.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
           </select>
         </div>
-        <button type="button" className={buttonClass} disabled={disabled || pending || !validMonth || !LOCATION.test(locationName)} onClick={generate}>
-          {pending ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <ChartNoAxesCombined className="size-4" aria-hidden="true" />}
-          {pending ? "Generating report…" : "Generate monthly report"}
+        <button type="button" className={buttonClass} disabled={disabled || pending !== null || !validMonth || !LOCATION.test(locationName)} onClick={() => execute("generate")}>
+          {pending === "generate" ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <ChartNoAxesCombined className="size-4" aria-hidden="true" />}
+          {pending === "generate" ? "Generating report…" : "Generate monthly report"}
         </button>
       </div>
-      {pending && <p role="status" className="text-sm text-muted-foreground">Retrieving Google performance data…</p>}
+      {pending === "generate" && <p role="status" className="text-sm text-muted-foreground">Retrieving Google performance data…</p>}
+      {pending === "download" && <p role="status" className="text-sm text-muted-foreground">Retrieving fresh Google data and preparing the PDF…</p>}
+      {downloadNotice && <p role="status" className="text-sm text-primary">PDF prepared. Check your browser downloads.</p>}
       {error && <p role="alert" className="rounded-lg border border-destructive/20 bg-destructive/5 p-3 text-sm text-destructive">{error}</p>}
       {result && (
         <div className="space-y-2" aria-live="polite">
-          <p className="text-xs text-muted-foreground">Retrieved {fetchedFormat.format(new Date(result.fetchedAt))} IST</p>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs text-muted-foreground">Retrieved {fetchedFormat.format(new Date(result.fetchedAt))} IST</p>
+            <button type="button" className={secondaryClass} disabled={disabled || pending !== null || !validMonth || !LOCATION.test(locationName)} onClick={() => execute("download")}>
+              {pending === "download" ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <Download className="size-4" aria-hidden="true" />}
+              {pending === "download" ? "Preparing PDF…" : "Download PDF"}
+            </button>
+          </div>
+          <p className="text-xs text-muted-foreground">PDF export retrieves fresh data from Google. Values may differ from this preview.</p>
           <GmbMonthlyPerformance report={result.report} />
         </div>
       )}
