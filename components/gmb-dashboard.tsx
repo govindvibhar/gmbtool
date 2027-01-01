@@ -1,7 +1,7 @@
 "use client";
 
 import * as Sentry from "@sentry/nextjs";
-import { CheckCircle2, ChevronDown, Copy, ExternalLink, LoaderCircle, MapPin, MessageSquare, Search, ShieldCheck, Sparkles, Star, Unplug } from "lucide-react";
+import { CheckCircle2, ChevronDown, Copy, ExternalLink, Flag, LoaderCircle, MapPin, MessageSquare, Search, ShieldCheck, Sparkles, Star, Unplug } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useId, useRef, useState } from "react";
 import type { GmbAuditCheck, GmbAuditResult, GmbCheckStatus, GmbSeverity } from "@/lib/gmb/audit";
@@ -36,6 +36,19 @@ const secondaryClass = "inline-flex min-h-11 items-center justify-center gap-2 r
 const selectClass = "min-h-11 w-full appearance-none rounded-lg border bg-card py-2.5 pl-3 pr-9 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-60";
 const fixFields = new Set<string>(["primary_category", "description", "regular_hours", "special_hours"]);
 const draftReasons = new Set<string>(["disabled", "not_configured", "rate_limit", "timeout", "provider_error", "invalid_response"]);
+const GOOGLE_REVIEWS_TOOL_URL = "https://support.google.com/business/workflow/9945796";
+const GOOGLE_REVIEW_HELP_URL = "https://support.google.com/business/answer/4596773";
+const GOOGLE_REVIEW_POLICY_URL = "https://support.google.com/contributionpolicy/answer/7400114";
+const reportReasons = {
+  fake_engagement: { label: "Suspected fake engagement", guidance: "Identify reliable evidence that the feedback does not reflect a real experience or involves paid or coordinated activity. A missing customer record alone is not proof." },
+  spam: { label: "Spam or promotion", guidance: "Identify irrelevant advertising, repeated promotional material or another specific spam indicator." },
+  off_topic: { label: "Off-topic content", guidance: "Explain how the content is unrelated to an experience at this location." },
+  harassment: { label: "Harassment or offensive content", guidance: "Identify the relevant policy and describe the offending behavior without repeating abusive language." },
+  privacy: { label: "Personal information", guidance: "Describe the privacy issue without copying or revealing the personal information itself." },
+  conflict: { label: "Conflict of interest", guidance: "Explain the verified relationship or other factual evidence of bias. Do not assume a reviewer is a competitor." },
+} as const;
+type ReportReason = keyof typeof reportReasons;
+type ReportMode = "report" | "appeal";
 const GOOGLE_PERMISSIONS_URL = "https://myaccount.google.com/connections";
 const ACCOUNT = /^accounts\/[0-9]{1,100}$/;
 const LOCATION = /^locations\/[0-9]{1,100}$/;
@@ -310,6 +323,113 @@ async function post(path: string, body: Record<string, unknown> | null, signal: 
   return data;
 }
 
+function isReportReason(value: unknown): value is ReportReason {
+  return typeof value === "string" && Object.hasOwn(reportReasons, value);
+}
+
+function makeReportDraft(reason: ReportReason, mode: ReportMode, evidence: string): string {
+  const facts = evidence.trim();
+  if (!facts || facts.length > 800 || !isReportReason(reason) || (mode !== "report" && mode !== "appeal")) {
+    throw new Error("Invalid review report details.");
+  }
+  return [
+    mode === "appeal" ? "I request reconsideration of the decision on my previously reported review." : "I request a policy review of this Google Business Profile review.",
+    `Possible policy concern: ${reportReasons[reason].label}.`,
+    `Relevant facts and evidence: ${facts}`,
+    "Please assess the evidence against Google Maps content policies and remove the review only if it violates those policies. Thank you.",
+  ].join("\n\n");
+}
+
+function ReviewReportAssistant({ busy, onClose }: { busy: boolean; onClose: () => void }) {
+  const id = useId();
+  const [reason, setReason] = useState<ReportReason | "">("");
+  const [mode, setMode] = useState<ReportMode>("report");
+  const [evidence, setEvidence] = useState("");
+  const [policyChecked, setPolicyChecked] = useState(false);
+  const [factsChecked, setFactsChecked] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [copied, setCopied] = useState<boolean | null>(null);
+  const ready = reason !== "" && Boolean(evidence.trim()) && policyChecked && factsChecked;
+
+  function resetDraft() {
+    setDraft("");
+    setCopied(null);
+  }
+
+  function generate() {
+    if (!ready || busy) return;
+    try {
+      setDraft(makeReportDraft(reason, mode, evidence));
+      setCopied(null);
+    } catch {
+      Sentry.captureException(new Error("GBP review report draft generation failed."));
+    }
+  }
+
+  async function copy() {
+    if (!ready || !draft.trim() || busy) return;
+    try {
+      await navigator.clipboard.writeText(draft);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+  }
+
+  return (
+    <section aria-label="Review reporting assistant" className="min-w-0 space-y-4 rounded-lg border bg-background p-3 sm:p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4 className="flex items-center gap-2 text-sm font-semibold"><Flag className="size-4 text-primary" aria-hidden="true" /> Report a policy violation</h4>
+        <button type="button" className={secondaryClass} onClick={onClose} disabled={busy}>Close</button>
+      </div>
+      <p className="text-sm text-muted-foreground">A negative rating is not evidence of a fake review. Report only when you have a genuine policy concern. RankPulse does not determine whether a review is fake.</p>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div className="space-y-1">
+          <label htmlFor={id + "-mode"} className="block text-sm font-medium">Action</label>
+          <select id={id + "-mode"} value={mode} disabled={busy} className={`${selectClass} appearance-auto pr-3`} onChange={(event) => {
+            const value = event.target.value;
+            if (value === "report" || value === "appeal") { setMode(value); resetDraft(); }
+          }}><option value="report">New report</option><option value="appeal">One-time appeal (if eligible)</option></select>
+        </div>
+        <div className="space-y-1">
+          <label htmlFor={id + "-reason"} className="block text-sm font-medium">Policy concern</label>
+          <select id={id + "-reason"} value={reason} disabled={busy} className={`${selectClass} appearance-auto pr-3`} onChange={(event) => {
+            const value = event.target.value;
+            if (value === "" || isReportReason(value)) { setReason(value); setFactsChecked(false); resetDraft(); }
+          }}><option value="">Choose a concern</option>{Object.entries(reportReasons).map(([value, item]) => <option key={value} value={value}>{item.label}</option>)}</select>
+        </div>
+      </div>
+      {reason !== "" && <p className="rounded-lg bg-muted p-3 text-sm">{reportReasons[reason].guidance}</p>}
+      {mode === "appeal" && <p className="text-sm text-muted-foreground">Check the Google decision first. Submit an appeal only if Google shows that the review is eligible and you can explain why the decision should be reconsidered.</p>}
+      <div className="space-y-1">
+        <label htmlFor={id + "-evidence"} className="block text-sm font-medium">Evidence summary</label>
+        <textarea id={id + "-evidence"} value={evidence} maxLength={800} rows={4} disabled={busy}
+          className="w-full resize-y rounded-lg border bg-card p-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2"
+          placeholder="Describe specific verified facts and supporting evidence. Do not include private customer information."
+          onChange={(event) => { setEvidence(event.target.value); setFactsChecked(false); resetDraft(); }} />
+        <p className="text-right text-xs tabular-nums text-muted-foreground">{evidence.length}/800</p>
+      </div>
+      <div className="space-y-3">
+        <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-primary" checked={policyChecked} disabled={busy} onChange={(event) => { setPolicyChecked(event.target.checked); resetDraft(); }} /><span>I reviewed the <a href={GOOGLE_REVIEW_POLICY_URL} target="_blank" rel="noopener noreferrer" className="font-medium text-primary underline">Google Maps content policies</a>.</span></label>
+        <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-primary" checked={factsChecked} disabled={busy} onChange={(event) => { setFactsChecked(event.target.checked); resetDraft(); }} /><span>My report is based on factual evidence, not simply disagreement with a customer or a low rating.</span></label>
+      </div>
+      {!draft ? <button type="button" className={buttonClass} disabled={busy || !ready} onClick={generate}>Prepare {mode === "appeal" ? "appeal" : "report"} draft</button> : (
+        <div className="space-y-2">
+          <label htmlFor={id + "-draft"} className="block text-sm font-medium">Draft for reference</label>
+          <textarea id={id + "-draft"} value={draft} readOnly rows={7} className="w-full resize-y rounded-lg border bg-card p-3 text-sm" />
+          <button type="button" className={secondaryClass} disabled={busy || !ready} onClick={() => void copy()}><Copy className="size-4" aria-hidden="true" /> Copy draft</button>
+          {copied !== null && <p role="status" className="text-xs text-muted-foreground">{copied ? "Draft copied." : "Clipboard unavailable. Select and copy manually."}</p>}
+        </div>
+      )}
+      <div className="space-y-2 border-t pt-3">
+        <a href={GOOGLE_REVIEWS_TOOL_URL} target="_blank" rel="noopener noreferrer" className={secondaryClass}>Open Google Reviews Management Tool <ExternalLink className="size-4" aria-hidden="true" /></a>
+        <p className="text-xs text-muted-foreground">Select the correct business and review on Google. Choose the matching reason or eligible appeal, and submit yourself. The draft is for reference if Google asks for details. Check the decision in the same tool. RankPulse does not submit, store, or track this report; Google decides whether removal is warranted.</p>
+        <a href={GOOGLE_REVIEW_HELP_URL} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-sm font-medium text-primary underline">Reporting and appeal instructions <ExternalLink className="size-3" aria-hidden="true" /></a>
+      </div>
+    </section>
+  );
+}
+
 function Score({ audit }: { audit: GmbAuditResult }) {
   return (
     <div className="grid gap-3 sm:grid-cols-3">
@@ -365,10 +485,12 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
   const reviewReplyId = useId();
   const reviewEditorId = useId();
   const [reviewEditor, setReviewEditor] = useState<ReviewEditor | null>(null);
+  const [reportReviewId, setReportReviewId] = useState<string | null>(null);
 
   function clearReviews() {
     setReviews(null);
     setReviewEditor(null);
+    setReportReviewId(null);
     setReviewsPage(1);
     setReplyFilter("all");
     setRatingFilter("all");
@@ -518,6 +640,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
         accountName, locationName, ...(next ? { pageToken: reviews?.nextPageToken } : {}),
       }, signal), accountName, locationName);
       setReviewEditor(null);
+      setReportReviewId(null);
       setReviews(page);
       setReviewsPage(next ? reviewsPage + 1 : 1);
     });
@@ -783,10 +906,13 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
                       <span>Fetched <time dateTime={reviews.fetchedAt}>{formatReviewDate(reviews.fetchedAt)}</time></span>
                     </div>
                     <div className="grid gap-3 sm:grid-cols-2">
-                      <div className="space-y-1"><label htmlFor={reviewRatingId} className="block text-sm font-medium">Rating</label><select id={reviewRatingId} value={ratingFilter} disabled={busy} className={`${selectClass} appearance-auto pr-3`} onChange={(event) => { const value = event.target.value; if (["all", "1", "2", "3", "4", "5", "unknown"].includes(value)) { setRatingFilter(value as RatingFilter); setReviewEditor(null); } }}><option value="all">All ratings</option>{[5, 4, 3, 2, 1].map((rating) => <option key={rating} value={String(rating)}>{rating} star{rating === 1 ? "" : "s"}</option>)}<option value="unknown">Rating unavailable</option></select></div>
-                      <div className="space-y-1"><label htmlFor={reviewReplyId} className="block text-sm font-medium">Reply status</label><select id={reviewReplyId} value={replyFilter} disabled={busy} className={`${selectClass} appearance-auto pr-3`} onChange={(event) => { const value = event.target.value; if (value === "all" || value === "replied" || value === "unreplied") { setReplyFilter(value); setReviewEditor(null); } }}><option value="all">All reviews</option><option value="unreplied">Needs reply</option><option value="replied">Replied</option></select></div>
+                      <div className="space-y-1"><label htmlFor={reviewRatingId} className="block text-sm font-medium">Rating</label><select id={reviewRatingId} value={ratingFilter} disabled={busy} className={`${selectClass} appearance-auto pr-3`} onChange={(event) => { const value = event.target.value; if (["all", "1", "2", "3", "4", "5", "unknown"].includes(value)) { setRatingFilter(value as RatingFilter); setReviewEditor(null); setReportReviewId(null); } }}><option value="all">All ratings</option>{[5, 4, 3, 2, 1].map((rating) => <option key={rating} value={String(rating)}>{rating} star{rating === 1 ? "" : "s"}</option>)}<option value="unknown">Rating unavailable</option></select></div>
+                      <div className="space-y-1"><label htmlFor={reviewReplyId} className="block text-sm font-medium">Reply status</label><select id={reviewReplyId} value={replyFilter} disabled={busy} className={`${selectClass} appearance-auto pr-3`} onChange={(event) => { const value = event.target.value; if (value === "all" || value === "replied" || value === "unreplied") { setReplyFilter(value); setReviewEditor(null); setReportReviewId(null); } }}><option value="all">All reviews</option><option value="unreplied">Needs reply</option><option value="replied">Replied</option></select></div>
                     </div>
-                    <p className="text-xs text-muted-foreground">Filters apply to this loaded page, not all reviews.</p>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs text-muted-foreground">Filters apply to this loaded page, not all reviews.</p>
+                      <a href={GOOGLE_REVIEWS_TOOL_URL} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-sm font-medium text-primary underline">Check report status on Google <ExternalLink className="size-3" aria-hidden="true" /></a>
+                    </div>
                     {filteredReviews.length === 0 ? <p role="status" className="rounded-lg bg-muted p-3 text-sm">{reviews.items.length === 0 ? "No reviews were returned on this page." : "No reviews match these filters."}</p> : (
                       <ul className="divide-y rounded-xl border px-4">
                         {filteredReviews.map((review) => (
@@ -798,7 +924,16 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
                             <time className="block text-xs text-muted-foreground" dateTime={review.updatedAt}>{formatReviewDate(review.updatedAt)}</time>
                             <p className="whitespace-pre-wrap break-words text-sm">{review.comment ?? "Rating only; no written review."}</p>
                             {review.reply && <div className="space-y-1 rounded-lg border bg-background p-3"><p className="text-xs font-semibold text-muted-foreground">Business reply</p><p className="whitespace-pre-wrap break-words text-sm">{review.reply.comment}</p><time dateTime={review.reply.updatedAt} className="block text-xs text-muted-foreground">{formatReviewDate(review.reply.updatedAt)}</time></div>}
-                            {renderReviewDraft(review)}
+                            <div className="space-y-3">
+                              {renderReviewDraft(review)}
+                              {reportReviewId === review.reviewId ? (
+                                <ReviewReportAssistant key={review.reviewId} busy={busy} onClose={() => setReportReviewId(null)} />
+                              ) : (
+                                <button type="button" className={secondaryClass} disabled={busy || reportReviewId !== null} onClick={() => setReportReviewId(review.reviewId)}>
+                                  <Flag className="size-4" aria-hidden="true" /> Report suspicious review
+                                </button>
+                              )}
+                            </div>
                           </li>
                         ))}
                       </ul>
