@@ -1,0 +1,300 @@
+"use client";
+
+import * as Sentry from "@sentry/nextjs";
+import { ExternalLink, FileText, LoaderCircle, RefreshCw, Trash2 } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { useId, useRef, useState } from "react";
+import type { GmbPostPage, GmbPostSummary } from "@/lib/gmb/post-list";
+import type { GmbPostDeleteInput } from "@/lib/gmb/post-delete";
+import type { GmbPostState } from "@/lib/gmb/posts";
+
+type Props = {
+  accountName: string;
+  locationName: string;
+  locationTitle: string;
+  deleteEnabled?: boolean;
+  disabled?: boolean;
+  onBusyChange?: (busy: boolean) => void;
+  onConnectionChanged?: () => void;
+};
+
+type Filter = "all" | "unknown" | GmbPostState;
+type PostsPage = GmbPostPage & { fetchedAt: string };
+
+const ACCOUNT = /^accounts\/[0-9]{1,100}$/;
+const LOCATION = /^locations\/[0-9]{1,100}$/;
+const POST_ID = /^[A-Za-z0-9_-]{1,200}$/;
+const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const states: Record<GmbPostState, { label: string; color: string }> = {
+  REJECTED: { label: "Rejected", color: "bg-destructive/10 text-destructive" },
+  LIVE: { label: "Live", color: "bg-emerald-50 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200" },
+  PROCESSING: { label: "Processing", color: "bg-amber-50 text-amber-800 dark:bg-amber-950 dark:text-amber-200" },
+  SCHEDULED: { label: "Scheduled", color: "bg-blue-50 text-blue-800 dark:bg-blue-950 dark:text-blue-200" },
+  RECURRING: { label: "Recurring", color: "bg-violet-50 text-violet-800 dark:bg-violet-950 dark:text-violet-200" },
+};
+const topics: Record<NonNullable<GmbPostSummary["topic"]>, string> = { STANDARD: "Update", OFFER: "Offer", EVENT: "Event", ALERT: "Alert" };
+const secondaryClass = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border bg-card px-4 py-2.5 text-sm font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
+const buttonClass = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
+const dangerClass = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-destructive px-4 py-2.5 text-sm font-semibold text-white hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
+const connectionCodes = new Set(["connection_required", "connection_changed", "reconnect_required", "authorization_failed"]);
+
+class ApiError extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) {
+    super(message);
+  }
+}
+
+function record(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid post response.");
+  return value as Record<string, unknown>;
+}
+
+function timestamp(value: unknown): string | null {
+  if (value === null) return null;
+  if (typeof value !== "string" || value.length > 40 || !TIMESTAMP.test(value) || !Number.isFinite(Date.parse(value))) throw new Error("Invalid post timestamp.");
+  return value;
+}
+
+function optionalText(value: unknown, max: number): string | null {
+  if (value === null) return null;
+  if (typeof value !== "string" || value.length > max || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value)) throw new Error("Invalid post text.");
+  return value;
+}
+
+function parsePage(data: unknown, accountName: string, locationName: string): PostsPage {
+  const page = record(data);
+  if (page.kind !== "posts" || page.accountName !== accountName || page.locationName !== locationName ||
+      !Array.isArray(page.items) || page.items.length > 20) throw new Error("Invalid post page.");
+  const fetchedAt = timestamp(page.fetchedAt);
+  if (!fetchedAt) throw new Error("Invalid fetch time.");
+  const items = page.items.map((value: unknown): GmbPostSummary => {
+    const item = record(value);
+    if (typeof item.postId !== "string" || !POST_ID.test(item.postId) ||
+        (item.state !== null && (typeof item.state !== "string" || !Object.hasOwn(states, item.state))) ||
+        (item.topic !== null && (typeof item.topic !== "string" || !Object.hasOwn(topics, item.topic))) ||
+        typeof item.hasMedia !== "boolean") throw new Error("Invalid post.");
+    return {
+      postId: item.postId,
+      state: item.state as GmbPostSummary["state"],
+      topic: item.topic as GmbPostSummary["topic"],
+      summary: optionalText(item.summary, 16384),
+      languageCode: optionalText(item.languageCode, 64),
+      createdAt: timestamp(item.createdAt),
+      updatedAt: timestamp(item.updatedAt),
+      scheduledAt: timestamp(item.scheduledAt),
+      hasMedia: item.hasMedia,
+    };
+  });
+  if (new Set(items.map((item) => item.postId)).size !== items.length ||
+      (page.nextPageToken !== null && (typeof page.nextPageToken !== "string" || !/^[\x21-\x7e]{1,4096}$/.test(page.nextPageToken)))) throw new Error("Invalid post pagination.");
+  return { items, fetchedAt, nextPageToken: page.nextPageToken as string | null };
+}
+
+function parseDeleted(data: unknown, input: GmbPostDeleteInput): void {
+  const result = record(data);
+  if (result.status !== "deleted" || result.accountName !== input.accountName || result.locationName !== input.locationName ||
+      result.postId !== input.postId) throw new Error("Deletion was not confirmed.");
+}
+
+function versionKey(post: GmbPostSummary): string {
+  return `${post.postId}:${post.updatedAt ?? ""}`;
+}
+
+function canDelete(post: GmbPostSummary): boolean {
+  return post.state === "REJECTED" && post.updatedAt !== null && POST_ID.test(post.postId);
+}
+
+function displayTime(value: string): string {
+  return new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+async function api(path: "list" | "delete", payload: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
+  const response = await fetch(`/api/gmb/posts/${path}`, {
+    method: "POST", cache: "no-store", credentials: "same-origin", redirect: "error",
+    headers: { "Content-Type": "application/json", "X-RankPulse-Action": path === "list" ? "list-gmb-posts" : "delete-rejected-gmb-post" },
+    signal, body: JSON.stringify(payload),
+  });
+  const data: unknown = await response.json();
+  if (!response.ok) {
+    const root = data && typeof data === "object" && !Array.isArray(data) ? data as Record<string, unknown> : {};
+    const message = typeof root.error === "string" && root.error.length <= 300 ? root.error : "Google did not confirm the request.";
+    throw new ApiError(response.status, typeof root.code === "string" ? root.code : "", message);
+  }
+  return data;
+}
+
+export function GmbPostManager({ accountName, locationName, locationTitle, deleteEnabled = false, disabled = false, onBusyChange, onConnectionChanged }: Props) {
+  const id = useId();
+  const router = useRouter();
+  const [page, setPage] = useState<PostsPage | null>(null);
+  const [pageNumber, setPageNumber] = useState(1);
+  const [filter, setFilter] = useState<Filter>("all");
+  const [pending, setPending] = useState<"list" | "delete" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [selectedVersion, setSelectedVersion] = useState<string | null>(null);
+  const [approved, setApproved] = useState(false);
+  const [needsRefresh, setNeedsRefresh] = useState(false);
+  const [attempted, setAttempted] = useState<Set<string>>(() => new Set());
+  const inFlight = useRef(false);
+  const validSelection = ACCOUNT.test(accountName) && LOCATION.test(locationName);
+  const busy = disabled || pending !== null || !validSelection;
+
+  function clearApproval() {
+    setSelectedVersion(null);
+    setApproved(false);
+  }
+
+  async function execute(action: "list" | "delete", run: (signal: AbortSignal) => Promise<void>) {
+    if (busy || inFlight.current) return;
+    inFlight.current = true;
+    setPending(action);
+    setError(null);
+    setNotice(null);
+    onBusyChange?.(true);
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), action === "delete" ? 65000 : 40000);
+    try {
+      await run(controller.signal);
+    } catch (failure) {
+      if (action === "delete") setNeedsRefresh(true);
+      if (failure instanceof ApiError) {
+        if (failure.status === 401) {
+          setPage(null);
+          router.push("/login");
+          return;
+        }
+        if (connectionCodes.has(failure.code)) {
+          setPage(null);
+          onConnectionChanged?.();
+        }
+        setError(action === "delete" ? `${failure.message} Verify the post directly in Google before making another deletion request.` : failure.message);
+      } else {
+        Sentry.captureException(new Error(action === "delete" ? "GBP post deletion response unconfirmed." : "GBP post list request failed."));
+        setError(action === "delete" ? "Deletion was not confirmed. Check Google before making another request." : "Unable to load Google posts. Please try again.");
+      }
+    } finally {
+      window.clearTimeout(timeout);
+      inFlight.current = false;
+      setPending(null);
+      onBusyChange?.(false);
+    }
+  }
+
+  function load(next = false) {
+    if (busy || inFlight.current || (next && (!page?.nextPageToken || needsRefresh))) return;
+    const cursor = next ? page?.nextPageToken : undefined;
+    const nextNumber = next ? pageNumber + 1 : 1;
+    clearApproval();
+    setPage(null);
+    void execute("list", async (signal) => {
+      const result = parsePage(await api("list", { accountName, locationName, ...(cursor ? { pageToken: cursor } : {}) }, signal), accountName, locationName);
+      setPage(result);
+      setPageNumber(nextNumber);
+      setNeedsRefresh(false);
+    });
+  }
+
+  function remove(post: GmbPostSummary) {
+    const version = versionKey(post);
+    if (!deleteEnabled || busy || needsRefresh || inFlight.current || !approved || selectedVersion !== version ||
+        attempted.has(version) || !canDelete(post) || !post.updatedAt || !page?.items.some((item) => versionKey(item) === version && canDelete(item))) return;
+    const input: GmbPostDeleteInput = { accountName, locationName, postId: post.postId, expectedUpdatedAt: post.updatedAt, confirmed: true };
+    setAttempted((previous) => new Set(previous).add(version));
+    clearApproval();
+    void execute("delete", async (signal) => {
+      parseDeleted(await api("delete", { ...input }, signal), input);
+      setPage((current) => current ? { ...current, items: current.items.filter((item) => item.postId !== post.postId), nextPageToken: null } : null);
+      setNeedsRefresh(true);
+      setNotice("Google confirmed the post was deleted. Reload posts for the latest list.");
+    });
+  }
+
+  const items = page?.items.filter((post) => filter === "all" || (filter === "unknown" ? post.state === null : post.state === filter)) ?? [];
+  const rejectedCount = page?.items.filter((post) => post.state === "REJECTED").length ?? 0;
+
+  if (!validSelection) return null;
+
+  return (
+    <section aria-label="Google Business posts" aria-busy={pending !== null} className="min-w-0 space-y-4 border-t pt-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="flex items-center gap-2 text-base font-semibold"><FileText className="size-5 text-primary" aria-hidden="true" /> Post manager</h3>
+          <p className="mt-1 break-words text-sm text-muted-foreground">Google posts for {locationTitle}.</p>
+        </div>
+        <button type="button" className={secondaryClass} disabled={busy} onClick={() => load()}>
+          {pending === "list" ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <RefreshCw className="size-4" aria-hidden="true" />}
+          {page ? "Reload posts" : "Load posts"}
+        </button>
+      </div>
+      <p className="text-xs text-muted-foreground">Posts are retrieved from Google, not saved in RankPulse. Google reports the status but does not provide an exact rejection reason in this response.</p>
+      {error && <p role="alert" className="break-words rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">{error}</p>}
+      {notice && <p role="status" className="rounded-lg border bg-background p-3 text-sm">{notice}</p>}
+      {page && <>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="rounded-lg border bg-background p-3">
+            <p className="text-xs text-muted-foreground">Rejected on this page</p>
+            <p className="mt-1 text-xl font-semibold tabular-nums">{rejectedCount} <span className="text-sm font-normal text-muted-foreground">of {page.items.length} posts</span></p>
+          </div>
+          <div className="space-y-1">
+            <label htmlFor={id + "-filter"} className="block text-sm font-medium">Post status</label>
+            <select id={id + "-filter"} className="min-h-11 w-full rounded-lg border bg-card px-3 py-2 text-sm" disabled={busy} value={filter}
+              onChange={(event) => { const value = event.target.value; if (value === "all" || value === "unknown" || Object.hasOwn(states, value)) { setFilter(value as Filter); clearApproval(); } }}>
+              <option value="all">All statuses</option>
+              {Object.entries(states).map(([value, state]) => <option key={value} value={value}>{state.label}</option>)}
+              <option value="unknown">Status unavailable</option>
+            </select>
+          </div>
+        </div>
+        <p className="text-xs text-muted-foreground">Page {pageNumber} · Loaded {displayTime(page.fetchedAt)}. Filters apply to this page only.</p>
+        {needsRefresh && <p className="text-sm text-muted-foreground">Reload the list before deleting another post or moving to the next page.</p>}
+        {!items.length ? <p className="rounded-lg border bg-background p-4 text-sm text-muted-foreground">No matching posts on this page.</p> :
+          <ul className="space-y-3">
+            {items.map((post) => {
+              const state = post.state ? states[post.state] : { label: "Status unavailable", color: "bg-muted text-muted-foreground" };
+              const version = versionKey(post);
+              const selected = selectedVersion === version;
+              const eligible = canDelete(post);
+              return (
+                <li key={post.postId} className="min-w-0 space-y-3 rounded-xl border bg-background p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2"><span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${state.color}`}>{state.label}</span><span className="text-xs text-muted-foreground">{post.topic ? topics[post.topic] : "Type unavailable"}</span></div>
+                  <p className="max-h-56 overflow-y-auto whitespace-pre-wrap break-words text-sm">{post.summary ?? "Post text unavailable."}</p>
+                  <ul className="grid gap-1 text-xs text-muted-foreground">
+                    {post.createdAt && <li>Created: <time dateTime={post.createdAt}>{displayTime(post.createdAt)}</time></li>}
+                    {post.updatedAt && <li>Updated: <time dateTime={post.updatedAt}>{displayTime(post.updatedAt)}</time></li>}
+                    {post.scheduledAt && <li>Scheduled: <time dateTime={post.scheduledAt}>{displayTime(post.scheduledAt)}</time></li>}
+                    {post.hasMedia && <li>Includes media. Review it in Google.</li>}
+                    <li className="break-all">Post reference: {post.postId}</li>
+                  </ul>
+                  {post.state === "REJECTED" && <div className="space-y-2 border-t pt-3">
+                    <p className="text-xs text-muted-foreground">Review the <a href="https://support.google.com/business/answer/7213077" target="_blank" rel="noopener noreferrer" className="text-primary underline">Google post policies</a> and inspect the full post before deciding whether to revise or delete it.</p>
+                    <a href="https://business.google.com/" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-sm font-medium text-primary underline">Check post in Google <ExternalLink className="size-3.5" aria-hidden="true" /></a>
+                    {deleteEnabled && !eligible && <p className="text-xs text-muted-foreground">Deletion is unavailable without a verified post version.</p>}
+                    {deleteEnabled && attempted.has(version) && <p className="text-xs text-muted-foreground">Deletion of this version was already attempted. Check the post in Google before taking further action.</p>}
+                    {deleteEnabled && eligible && !attempted.has(version) && !selected && <button type="button" className={secondaryClass} disabled={busy || needsRefresh || selectedVersion !== null} onClick={() => { setSelectedVersion(version); setApproved(false); }}><Trash2 className="size-4 text-destructive" aria-hidden="true" /> Review deletion</button>}
+                    {deleteEnabled && eligible && selected && <div className="space-y-3 rounded-lg border border-destructive/40 p-3">
+                      <h4 className="text-sm font-semibold">Permanently delete this rejected post?</h4>
+                      <p className="break-words text-sm">Business: <strong>{locationTitle}</strong>. Post reference: <span className="break-all">{post.postId}</span>. Its full content and media may not be shown here. Deletion cannot be undone.</p>
+                      <p className="text-xs text-muted-foreground">RankPulse rechecks the status and version before deletion. Google does not provide atomic conditional deletion, so changes made at the same time may not be detected.</p>
+                      <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-primary" checked={approved} disabled={busy || needsRefresh} onChange={(event) => setApproved(event.target.checked)} /><span>I manage this business, reviewed this exact post in Google, and approve its permanent deletion.</span></label>
+                      <div className="flex flex-col gap-2 sm:flex-row">
+                        <button type="button" className={dangerClass} disabled={busy || !approved || needsRefresh} onClick={() => remove(post)}><Trash2 className="size-4" aria-hidden="true" /> Permanently delete</button>
+                        <button type="button" className={secondaryClass} disabled={busy} onClick={clearApproval}>Cancel</button>
+                      </div>
+                    </div>}
+                  </div>}
+                </li>
+              );
+            })}
+          </ul>}
+        <div className="flex flex-wrap gap-2">
+          {pageNumber > 1 && <button type="button" className={secondaryClass} disabled={busy} onClick={() => load()}>First page</button>}
+          {page.nextPageToken && <button type="button" className={secondaryClass} disabled={busy || needsRefresh} onClick={() => load(true)}>Next page</button>}
+          {needsRefresh && <button type="button" className={buttonClass} disabled={busy} onClick={() => load()}>Refresh posts</button>}
+        </div>
+      </>}
+      {pending === "delete" && <p role="status" className="flex items-center gap-2 text-sm"><LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> Waiting for Google confirmation…</p>}
+      <a href="https://business.google.com/" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-sm text-primary underline">Manage posts in Google <ExternalLink className="size-3.5" aria-hidden="true" /></a>
+    </section>
+  );
+}
