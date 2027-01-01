@@ -1,5 +1,5 @@
 import * as Sentry from "@sentry/nextjs";
-import { Activity, ArrowLeft, CheckCircle2, FileSearch, ShieldCheck } from "lucide-react";
+import { Activity, ArrowLeft, CheckCircle2, Download, FileSearch, ShieldCheck } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
@@ -201,7 +201,13 @@ export default async function AuditReport({ params, searchParams }: {
                   <p className="mt-2 break-all text-sm font-medium">{audit.sites.url}</p>
                   <p className="mt-2 text-xs text-muted-foreground"><time dateTime={audit.created_at}>{formatDate(audit.created_at)}</time></p>
                 </div>
-                <span className="inline-flex items-center gap-2 rounded-full bg-accent px-3 py-2 text-xs font-medium text-accent-foreground"><ShieldCheck className="size-4" aria-hidden="true" /> Private report</span>
+                <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto sm:justify-end">
+                  <span className="inline-flex items-center gap-2 rounded-full bg-accent px-3 py-2 text-xs font-medium text-accent-foreground"><ShieldCheck className="size-4" aria-hidden="true" /> Private report</span>
+                  <a href={`/api/reports/${id}/pdf`} className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary sm:w-auto" aria-describedby="pdf-download-help">
+                    <Download className="size-4" aria-hidden="true" /> Download PDF
+                  </a>
+                  <p id="pdf-download-help" className="w-full text-xs text-muted-foreground sm:text-right">Exports the full report, including all severities.</p>
+                </div>
               </section>
               {!report.hasAnalysis && <p role="status" className="rounded-xl border bg-card p-4 text-sm">This older audit has no saved analysis. Run a new audit from your dashboard to get scores and recommendations.</p>}
               <section aria-label="Audit scores" className="grid gap-4 sm:grid-cols-3">
