@@ -7,6 +7,7 @@ import { useId, useRef, useState } from "react";
 import type { GmbPostPage, GmbPostSummary } from "@/lib/gmb/post-list";
 import type { GmbPostDeleteInput } from "@/lib/gmb/post-delete";
 import type { GmbPostState } from "@/lib/gmb/posts";
+import type { GmbPostRewritePreferences, GmbPostRewriteFallback } from "@/lib/gmb/post-rewrite";
 import { assessRejectedGmbPost, createGmbPostFixDraft, GMB_POST_HELP_URL, GMB_POST_POLICY_URL, hasUnfilledPostPlaceholders, type GmbPostFixLanguage, type GmbPostFixTopic } from "@/lib/gmb/post-fix";
 
 type Props = {
@@ -21,6 +22,9 @@ type Props = {
 
 type Filter = "all" | "unknown" | GmbPostState;
 type PostsPage = GmbPostPage & { fetchedAt: string };
+type RewriteIssue = GmbPostRewritePreferences["issues"][number];
+type RewriteResult = { source: "gemini"; draft: string } | { source: "local_template"; reason: GmbPostRewriteFallback };
+const fallbackReasons = new Set<string>(["disabled", "not_configured", "rate_limit", "timeout", "provider_error", "invalid_response"]);
 
 const ACCOUNT = /^accounts\/[0-9]{1,100}$/;
 const LOCATION = /^locations\/[0-9]{1,100}$/;
@@ -109,10 +113,10 @@ function displayTime(value: string): string {
   return new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
-async function api(path: "list" | "delete", payload: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
+async function api(path: "list" | "delete" | "rewrite", payload: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
   const response = await fetch(`/api/gmb/posts/${path}`, {
     method: "POST", cache: "no-store", credentials: "same-origin", redirect: "error",
-    headers: { "Content-Type": "application/json", "X-RankPulse-Action": path === "list" ? "list-gmb-posts" : "delete-rejected-gmb-post" },
+    headers: { "Content-Type": "application/json", "X-RankPulse-Action": path === "list" ? "list-gmb-posts" : path === "delete" ? "delete-rejected-gmb-post" : "rewrite-gmb-post" },
     signal, body: JSON.stringify(payload),
   });
   const data: unknown = await response.json();
@@ -124,13 +128,40 @@ async function api(path: "list" | "delete", payload: Record<string, unknown>, si
   return data;
 }
 
-function PostFixEditor({ post, busy, onClose }: { post: GmbPostSummary; busy: boolean; onClose: () => void }) {
+function parseRewrite(data: unknown, preferences: GmbPostRewritePreferences): RewriteResult {
+  const result = record(data);
+  if (result.status !== "completed" || result.topic !== preferences.topic || result.language !== preferences.language ||
+      result.requiresReview !== true || typeof result.draft !== "string" || result.draft.length > 1500) throw new Error("Invalid rewrite response.");
+  const template = createGmbPostFixDraft(preferences.topic, preferences.language).draft;
+  if (result.source === "local_template") {
+    if (result.draft !== template || typeof result.reason !== "string" || !fallbackReasons.has(result.reason)) throw new Error("Invalid fallback response.");
+    return { source: "local_template", reason: result.reason as GmbPostRewriteFallback };
+  }
+  const draft = result.draft.trim();
+  const placeholders = (text: string) => (text.match(/\[[^\[\]\r\n]+\]/g) ?? []).sort();
+  const outside = draft.replace(/\[[^\[\]\r\n]+\]/g, "");
+  if (result.source !== "gemini" || result.model !== "gemini-3.1-flash-lite" || !outside.trim() ||
+      JSON.stringify(placeholders(draft)) !== JSON.stringify(placeholders(template)) || /[\[\]]/.test(outside) ||
+      /[<>@{}`*#\x00-\x09\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]|(?:https?:\/\/|www\.|mailto:|javascript:|data:)|\p{N}/iu.test(draft)) throw new Error("Invalid AI rewrite template.");
+  return { source: "gemini", draft };
+}
+
+function PostFixEditor({ post, busy, rewriting, onClose, onRewrite }: {
+  post: GmbPostSummary;
+  busy: boolean;
+  rewriting: boolean;
+  onClose: () => void;
+  onRewrite: (preferences: GmbPostRewritePreferences, receive: (result: RewriteResult) => void) => void;
+}) {
   const editorId = useId();
   const topic: GmbPostFixTopic | null = post.topic === "STANDARD" || post.topic === "EVENT" || post.topic === "OFFER" ? post.topic : null;
   const [language, setLanguage] = useState<GmbPostFixLanguage>(() => /^hi(?:-|$)/i.test(post.languageCode ?? "") ? "hi" : "en");
   const [draft, setDraft] = useState(() => topic ? createGmbPostFixDraft(topic, language).draft : "");
   const [verified, setVerified] = useState(false);
   const [copyStatus, setCopyStatus] = useState<"copied" | "failed" | null>(null);
+  const [selectedIssues, setSelectedIssues] = useState<RewriteIssue[]>([]);
+  const [aiResult, setAiResult] = useState<RewriteResult | null>(null);
+  const [draftSource, setDraftSource] = useState<"local_template" | "gemini">("local_template");
   const assessment = assessRejectedGmbPost(post);
   const verification = topic ? createGmbPostFixDraft(topic, language).verification : [];
   const complete = Boolean(draft.trim()) && draft.trim().length <= 1500 &&
@@ -141,6 +172,23 @@ function PostFixEditor({ post, busy, onClose }: { post: GmbPostSummary; busy: bo
     if (busy || !topic || next === language) return;
     setLanguage(next);
     setDraft(createGmbPostFixDraft(topic, next).draft);
+    setDraftSource("local_template");
+    setAiResult(null);
+    setVerified(false);
+    setCopyStatus(null);
+  }
+
+  function generateAi() {
+    if (busy || !topic) return;
+    setAiResult(null);
+    onRewrite({ topic, language, issues: selectedIssues }, setAiResult);
+  }
+
+  function useAi() {
+    if (busy || aiResult?.source !== "gemini") return;
+    setDraft(aiResult.draft);
+    setDraftSource("gemini");
+    setAiResult(null);
     setVerified(false);
     setCopyStatus(null);
   }
@@ -162,13 +210,15 @@ function PostFixEditor({ post, busy, onClose }: { post: GmbPostSummary; busy: bo
         <h4 className="flex items-center gap-2 text-sm font-semibold"><Sparkles className="size-4 text-primary" aria-hidden="true" /> Fix &amp; rewrite</h4>
         <button type="button" className={secondaryClass} onClick={onClose} disabled={busy}>Close rewrite</button>
       </div>
-      <p className="text-xs text-muted-foreground">Local policy checks only. Google does not provide the exact rejection reason here. The original post is not sent to an AI provider and no Google changes are made.</p>
+      <p className="text-xs text-muted-foreground">Local policy checks only. Google does not provide the exact rejection reason here. Optional AI template generation sends only the selected checklist categories, language and post type; never the original post or your edited draft. No Google changes are made.</p>
       <div className="space-y-2">
         <h5 className="text-sm font-semibold">Potential issues and review checklist</h5>
         <ul className="space-y-2">
           {assessment.issues.map((issue) => <li key={issue.id} className="space-y-1 rounded-lg border bg-background p-3">
             <div className="flex flex-wrap items-center gap-2"><span className={`rounded-full px-2 py-0.5 text-xs font-medium ${issue.severity === "high" ? "bg-destructive/10 text-destructive" : "bg-muted text-muted-foreground"}`}>{issue.severity === "high" ? "Priority check" : "Review"}</span><span className="text-sm font-medium">{issue.label}</span></div>
             <p className="text-xs leading-relaxed text-muted-foreground">{issue.guidance}</p>
+            {topic && issue.id !== "unsupported_topic" && <label className="flex items-center gap-2 text-xs"><input type="checkbox" className="size-4 shrink-0 accent-primary" disabled={busy}
+              checked={selectedIssues.includes(issue.id as RewriteIssue)} onChange={(event) => { const selected = issue.id as RewriteIssue; setSelectedIssues((current) => event.target.checked ? [...new Set([...current, selected])] : current.filter((item) => item !== selected)); setAiResult(null); }} /><span>Include this category in AI template request</span></label>}
           </li>)}
         </ul>
         <div className="flex flex-wrap gap-3 text-xs"><a href={GMB_POST_POLICY_URL} target="_blank" rel="noopener noreferrer" className="text-primary underline">Google post policies</a><a href={GMB_POST_HELP_URL} target="_blank" rel="noopener noreferrer" className="text-primary underline">Post management guidance</a></div>
@@ -184,8 +234,20 @@ function PostFixEditor({ post, busy, onClose }: { post: GmbPostSummary; busy: bo
             <option value="en">English</option><option value="hi">हिंदी</option>
           </select>
         </div>
+        <div className="space-y-3 rounded-lg border bg-background p-3">
+          <p className="text-xs text-muted-foreground">Selected categories: {selectedIssues.length}. Generate a separate generic AI template without replacing your current draft.</p>
+          <button type="button" className={secondaryClass} disabled={busy} onClick={generateAi}>{rewriting ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <Sparkles className="size-4 text-primary" aria-hidden="true" />}{rewriting ? "Generating template…" : "Rewrite with AI"}</button>
+          {aiResult?.source === "local_template" && <p role="status" className="text-sm text-muted-foreground">AI is unavailable or returned an invalid template. Your current draft is unchanged; the local editor still works.</p>}
+          {aiResult?.source === "gemini" && <div className="space-y-2">
+            <p className="text-sm font-medium">AI template preview</p>
+            <p className="whitespace-pre-wrap break-words rounded-lg bg-muted p-3 text-sm">{aiResult.draft}</p>
+            <p className="text-xs text-muted-foreground">Using this template replaces the current draft. Fill the placeholders and review it again before copying.</p>
+            <button type="button" className={buttonClass} disabled={busy} onClick={useAi}>Use AI template</button>
+            <button type="button" className={secondaryClass} disabled={busy} onClick={() => setAiResult(null)}>Discard AI template</button>
+          </div>}
+        </div>
         <div className="space-y-1">
-          <label htmlFor={editorId + "-draft"} className="block text-sm font-medium">Post draft</label>
+          <label htmlFor={editorId + "-draft"} className="block text-sm font-medium">Post draft <span className="font-normal text-muted-foreground">({draftSource === "gemini" ? "AI template" : "Local template"})</span></label>
           <textarea id={editorId + "-draft"} value={draft} maxLength={1500} rows={6} disabled={busy}
             className="w-full resize-y rounded-lg border bg-background p-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2"
             onChange={(event) => { setDraft(event.target.value); setVerified(false); setCopyStatus(null); }} />
@@ -211,7 +273,7 @@ export function GmbPostManager({ accountName, locationName, locationTitle, delet
   const [page, setPage] = useState<PostsPage | null>(null);
   const [pageNumber, setPageNumber] = useState(1);
   const [filter, setFilter] = useState<Filter>("all");
-  const [pending, setPending] = useState<"list" | "delete" | null>(null);
+  const [pending, setPending] = useState<"list" | "delete" | "rewrite" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [selectedVersion, setSelectedVersion] = useState<string | null>(null);
@@ -228,7 +290,7 @@ export function GmbPostManager({ accountName, locationName, locationTitle, delet
     setApproved(false);
   }
 
-  async function execute(action: "list" | "delete", run: (signal: AbortSignal) => Promise<void>) {
+  async function execute(action: "list" | "delete" | "rewrite", run: (signal: AbortSignal) => Promise<void>) {
     if (busy || inFlight.current) return;
     inFlight.current = true;
     setPending(action);
@@ -253,8 +315,8 @@ export function GmbPostManager({ accountName, locationName, locationTitle, delet
         }
         setError(action === "delete" ? `${failure.message} Verify the post directly in Google before making another deletion request.` : failure.message);
       } else {
-        Sentry.captureException(new Error(action === "delete" ? "GBP post deletion response unconfirmed." : "GBP post list request failed."));
-        setError(action === "delete" ? "Deletion was not confirmed. Check Google before making another request." : "Unable to load Google posts. Please try again.");
+        Sentry.captureException(new Error(action === "delete" ? "GBP post deletion response unconfirmed." : action === "rewrite" ? "GBP post rewrite request failed." : "GBP post list request failed."));
+        setError(action === "delete" ? "Deletion was not confirmed. Check Google before making another request." : action === "rewrite" ? "Unable to generate an AI template. Your current draft is unchanged." : "Unable to load Google posts. Please try again.");
       }
     } finally {
       window.clearTimeout(timeout);
@@ -262,6 +324,15 @@ export function GmbPostManager({ accountName, locationName, locationTitle, delet
       setPending(null);
       onBusyChange?.(false);
     }
+  }
+
+  function rewrite(preferences: GmbPostRewritePreferences, receive: (result: RewriteResult) => void) {
+    if (busy || inFlight.current || needsRefresh || !fixVersion ||
+        !page?.items.some((item) => versionKey(item) === fixVersion && item.state === "REJECTED" && item.topic === preferences.topic)) return;
+    void execute("rewrite", async (signal) => {
+      const result = parseRewrite(await api("rewrite", { topic: preferences.topic, language: preferences.language, issues: preferences.issues }, signal), preferences);
+      receive(result);
+    });
   }
 
   function load(next = false) {
@@ -354,7 +425,7 @@ export function GmbPostManager({ accountName, locationName, locationTitle, delet
                     <p className="text-xs text-muted-foreground">Review the <a href="https://support.google.com/business/answer/7213077" target="_blank" rel="noopener noreferrer" className="text-primary underline">Google post policies</a> and inspect the full post before deciding whether to revise or delete it.</p>
                     <a href="https://business.google.com/" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-sm font-medium text-primary underline">Check post in Google <ExternalLink className="size-3.5" aria-hidden="true" /></a>
                     {fixVersion !== version && <button type="button" className={secondaryClass} disabled={busy || needsRefresh || fixVersion !== null || selectedVersion !== null} onClick={() => setFixVersion(version)}><Sparkles className="size-4 text-primary" aria-hidden="true" /> Fix &amp; rewrite</button>}
-                    {fixVersion === version && <PostFixEditor key={version} post={post} busy={busy || needsRefresh} onClose={() => setFixVersion(null)} />}
+                    {fixVersion === version && <PostFixEditor key={version} post={post} busy={busy || needsRefresh} rewriting={pending === "rewrite"} onClose={() => setFixVersion(null)} onRewrite={rewrite} />}
                     {deleteEnabled && !eligible && <p className="text-xs text-muted-foreground">Deletion is unavailable without a verified post version.</p>}
                     {deleteEnabled && attempted.has(version) && <p className="text-xs text-muted-foreground">Deletion of this version was already attempted. Check the post in Google before taking further action.</p>}
                     {deleteEnabled && eligible && !attempted.has(version) && !selected && <button type="button" className={secondaryClass} disabled={busy || needsRefresh || selectedVersion !== null || fixVersion !== null} onClick={() => { setSelectedVersion(version); setApproved(false); }}><Trash2 className="size-4 text-destructive" aria-hidden="true" /> Review deletion</button>}
