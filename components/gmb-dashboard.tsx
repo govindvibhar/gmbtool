@@ -1,14 +1,15 @@
 "use client";
 
 import * as Sentry from "@sentry/nextjs";
-import { CheckCircle2, ChevronDown, ExternalLink, LoaderCircle, MapPin, Search, ShieldCheck, Unplug } from "lucide-react";
+import { CheckCircle2, ChevronDown, Copy, ExternalLink, LoaderCircle, MapPin, Search, ShieldCheck, Sparkles, Unplug } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useId, useRef, useState } from "react";
 import type { GmbAuditCheck, GmbAuditResult, GmbCheckStatus, GmbSeverity } from "@/lib/gmb/audit";
 import type { GmbAccount, GmbLocationSummary, GmbPage } from "@/lib/gmb/client";
+import type { GmbFixDraft, GmbFixField } from "@/lib/gmb/fix-draft";
 
 type ConnectionStatus = "connected" | "disconnected" | "reconnect_required" | "unavailable";
-type Action = "connect" | "disconnect" | "accounts" | "locations" | "audit";
+type Action = "connect" | "disconnect" | "accounts" | "locations" | "audit" | "fix";
 type AuditResponse = { locationName: string; audit: GmbAuditResult; auditedAt: string };
 type PageKind = "accounts" | "locations";
 
@@ -21,6 +22,8 @@ interface GmbDashboardProps {
 const buttonClass = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground transition hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
 const secondaryClass = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border bg-card px-4 py-2.5 text-sm font-medium transition hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
 const selectClass = "min-h-11 w-full appearance-none rounded-lg border bg-card py-2.5 pl-3 pr-9 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-60";
+const fixFields = new Set<string>(["primary_category", "description", "regular_hours", "special_hours"]);
+const draftReasons = new Set<string>(["disabled", "not_configured", "rate_limit", "timeout", "provider_error", "invalid_response"]);
 const GOOGLE_PERMISSIONS_URL = "https://myaccount.google.com/connections";
 const ACCOUNT = /^accounts\/[0-9]{1,100}$/;
 const LOCATION = /^locations\/[0-9]{1,100}$/;
@@ -159,6 +162,29 @@ function parseAudit(data: unknown, expectedName: string): AuditResponse {
   };
 }
 
+function isFixField(field: string): field is GmbFixField {
+  return fixFields.has(field);
+}
+
+function parseFixDraft(data: unknown, field: GmbFixField): GmbFixDraft {
+  const value = object(data);
+  const clean = (item: unknown, max: number): item is string =>
+    typeof item === "string" && Boolean(item.trim()) && item.length <= max &&
+    !/[<>\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|(?:https?:\/\/|www\.|mailto:|javascript:|data:)/i.test(item);
+  if (!value || value.status !== "completed" || value.field !== field || value.requiresReview !== true ||
+      !clean(value.instructions, 800) || !clean(value.draft, 750) || !clean(value.verification, 500)) {
+    throw new Error("Invalid GBP fix draft response.");
+  }
+  const draft = { field, instructions: value.instructions, draft: value.draft, verification: value.verification, requiresReview: true as const };
+  if (value.source === "gemini" && value.model === "gemini-3.1-flash-lite") {
+    return { ...draft, source: "gemini", model: value.model };
+  }
+  if (value.source === "template" && typeof value.reason === "string" && draftReasons.has(value.reason)) {
+    return { ...draft, source: "template", reason: value.reason as Extract<GmbFixDraft, { source: "template" }>["reason"] };
+  }
+  throw new Error("Invalid GBP draft source.");
+}
+
 function mergeItems<T extends { name: string }>(previous: T[], next: T[]): T[] {
   return [...new Map([...previous, ...next].map((item) => [item.name, item])).values()].slice(0, 1000);
 }
@@ -232,6 +258,15 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
   const [showAll, setShowAll] = useState(false);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [disconnectedNotice, setDisconnectedNotice] = useState(false);
+  const [drafts, setDrafts] = useState<Partial<Record<GmbFixField, GmbFixDraft>>>({});
+  const [draftField, setDraftField] = useState<GmbFixField | null>(null);
+  const [copyStatus, setCopyStatus] = useState<{ field: GmbFixField; success: boolean } | null>(null);
+
+  function clearDrafts() {
+    setDrafts({});
+    setDraftField(null);
+    setCopyStatus(null);
+  }
 
   function clearLocations() {
     setLocations([]);
@@ -240,6 +275,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
     setLocationCursor(null);
     setResult(null);
     setShowAll(false);
+    clearDrafts();
   }
 
   function clearSelections() {
@@ -344,6 +380,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
         setLocationName(page.items[0]?.name ?? "");
         setResult(null);
         setShowAll(false);
+        clearDrafts();
       }
     });
   }
@@ -352,9 +389,69 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
     if (status !== "connected" || !LOCATION.test(locationName) || !locations.some((location) => location.name === locationName)) return;
     setResult(null);
     setShowAll(false);
+    clearDrafts();
     void execute("audit", async (signal) => {
       setResult(parseAudit(await post("/api/gmb/audit", { locationName }, signal), locationName));
     });
+  }
+
+  function generateFix(field: GmbFixField) {
+    if (status !== "connected" || inFlight.current || drafts[field] || !result?.audit.issues.some((check) => check.id === field)) return;
+    setDraftField(field);
+    setCopyStatus(null);
+    void execute("fix", async (signal) => {
+      const draft = parseFixDraft(await post("/api/gmb/fix", { field }, signal), field);
+      setDrafts((previous) => ({ ...previous, [field]: draft }));
+    });
+  }
+
+  async function copyDraft(field: GmbFixField) {
+    const draft = drafts[field]?.draft;
+    if (!draft || inFlight.current || status !== "connected") return;
+    try {
+      await navigator.clipboard.writeText(draft);
+      setCopyStatus({ field, success: true });
+    } catch {
+      setCopyStatus({ field, success: false });
+    }
+  }
+
+  function renderFix(check: GmbAuditCheck) {
+    if (!isFixField(check.id) || (check.status !== "issue" && check.status !== "review")) return null;
+    const field = check.id;
+    const draft = drafts[field];
+    const loading = pending === "fix" && draftField === field;
+    const copy = copyStatus?.field === field ? copyStatus : null;
+    return (
+      <div className="space-y-3">
+        {!draft ? (
+          <button type="button" className={secondaryClass} disabled={busy} onClick={() => generateFix(field)}>
+            {loading ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <Sparkles className="size-4 text-primary" aria-hidden="true" />}
+            {loading ? "Generating draft…" : "Generate AI fix"}
+          </button>
+        ) : (
+          <section aria-label={`${check.label} fix draft`} className="space-y-3 rounded-lg border bg-background p-3 sm:p-4">
+            <h6 className="flex items-center gap-2 text-sm font-semibold"><Sparkles className="size-4 text-primary" aria-hidden="true" />{draft.source === "gemini" ? "AI fix draft" : "Standard fix template"}</h6>
+            {draft.source === "template" && <p className="text-xs text-muted-foreground">AI is unavailable. Use this standard template instead.</p>}
+            <p className="whitespace-pre-wrap break-words text-sm">{draft.instructions}</p>
+            <label className="block text-xs font-medium" htmlFor={`${locationId}-draft-${field}`}>Editable draft</label>
+            <textarea id={`${locationId}-draft-${field}`} value={draft.draft} rows={field === "regular_hours" ? 7 : 4} maxLength={750}
+              disabled={busy} className="w-full resize-y rounded-lg border bg-card p-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2"
+              onChange={(event) => {
+                const text = event.target.value;
+                setDrafts((previous) => ({ ...previous, [field]: { ...draft, draft: text } }));
+                setCopyStatus(null);
+              }} />
+            <button type="button" className={secondaryClass} disabled={busy || !draft.draft.trim()} onClick={() => void copyDraft(field)}>
+              <Copy className="size-4" aria-hidden="true" /> Copy draft
+            </button>
+            {copy && <p role="status" className="text-xs text-muted-foreground">{copy.success ? "Draft copied." : "Clipboard unavailable. Select and copy the text manually."}</p>}
+            <p className="whitespace-pre-wrap break-words text-sm"><strong>Verify: </strong>{draft.verification}</p>
+            <p className="text-xs text-muted-foreground">Replace all bracketed placeholders and verify the facts before publishing. No changes have been made to your Google profile.</p>
+          </section>
+        )}
+      </div>
+    );
   }
 
   const busy = pending !== null;
@@ -432,7 +529,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
             {locations.length > 0 && (
               <div className="space-y-3">
                 <label className="block text-sm font-medium" htmlFor={locationId}>Business location</label>
-                <div className="relative"><select id={locationId} value={locationName} disabled={busy} className={selectClass} onChange={(event) => { setLocationName(event.target.value); setResult(null); setShowAll(false); setError(null); }}>
+                <div className="relative"><select id={locationId} value={locationName} disabled={busy} className={selectClass} onChange={(event) => { setLocationName(event.target.value); setResult(null); setShowAll(false); clearDrafts(); setError(null); }}>
                   <option value="">Choose a location</option>
                   {locations.map((location) => <option key={location.name} value={location.name}>{location.title || location.name}</option>)}
                 </select><ChevronDown className="pointer-events-none absolute right-3 top-3.5 size-4 text-muted-foreground" aria-hidden="true" /></div>
@@ -455,6 +552,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
                     <div className="flex flex-wrap items-center justify-between gap-2"><h5 className="text-sm font-semibold">{check.label}</h5><span className={`rounded-full px-2.5 py-1 text-xs font-medium ${statuses[check.status].style}`}>{statuses[check.status].label}{check.severity ? ` · ${check.severity}` : ""}</span></div>
                     <p className="text-sm text-muted-foreground">{check.evidence}</p>
                     {check.fix && <p className="break-words text-sm"><span className="font-medium">Recommended action: </span>{check.fix}</p>}
+                    {renderFix(check)}
                   </li>)}
                 </ul>
               </div>
