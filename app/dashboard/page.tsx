@@ -6,11 +6,19 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { logout } from "@/app/auth/actions";
 import { WebsiteAuditForm } from "@/components/website-audit-form";
+import { GmbDashboard } from "@/components/gmb-dashboard";
 
 export const metadata: Metadata = { title: "Dashboard | RankPulse", robots: { index: false, follow: false } };
 export const dynamic = "force-dynamic";
 
 type Workspace = { id: string; name: string };
+type GmbConnectionStatus = "connected" | "disconnected" | "reconnect_required" | "unavailable";
+type GmbConnectionMetadata = { status: string; connected_at: string | null };
+
+const gmbCallbackStatuses = new Set([
+  "connected", "already_connected", "connection_changed", "denied", "expired", "invalid_request",
+  "sign_in_required", "workspace_required", "unavailable", "permission_required", "retry", "failed",
+]);
 type Site = { id: string; url: string };
 type AuditSummary = { id: string; score: number | null; aeo_score: unknown; geo_score: unknown };
 type AuditJob = {
@@ -117,6 +125,37 @@ async function loadDashboard() {
       auditHistoryError = true;
     }
 
+    const gmbEnabled = process.env.GMB_ENABLED === "true" &&
+      Boolean(process.env.GMB_CLIENT_ID && process.env.GMB_CLIENT_SECRET &&
+        process.env.GMB_TOKEN_ENCRYPTION_KEY && process.env.SUPABASE_SERVICE_ROLE_KEY &&
+        process.env.NEXT_PUBLIC_SITE_URL);
+    let gmbStatus: GmbConnectionStatus = "disconnected";
+    let gmbConnectedAt: string | null = null;
+
+    if (gmbEnabled) {
+      try {
+        const { data: connection, error: connectionError } = await supabase
+          .from("gmb_connections")
+          .select("status, connected_at")
+          .eq("workspace_id", workspace.id)
+          .maybeSingle<GmbConnectionMetadata>();
+
+        if (connectionError) throw new Error("GBP connection status lookup failed.");
+        if (connection) {
+          if (connection.status === "connected" || connection.status === "disconnected" ||
+              connection.status === "reconnect_required") {
+            gmbStatus = connection.status;
+            gmbConnectedAt = connection.connected_at;
+          } else {
+            gmbStatus = "unavailable";
+          }
+        }
+      } catch {
+        Sentry.captureException(new Error("Dashboard GBP connection status could not be loaded."));
+        gmbStatus = "unavailable";
+      }
+    }
+
     return {
       status: "ready",
       workspace,
@@ -124,6 +163,9 @@ async function loadDashboard() {
       jobs,
       latestAudit: jobs.find(job => job.status === "completed" && Boolean(job.audit)) ?? null,
       crawlerEnabled,
+      gmbEnabled,
+      gmbStatus,
+      gmbConnectedAt,
       auditHistoryError,
       email: user.email ?? "Account",
     } as const;
@@ -133,11 +175,15 @@ async function loadDashboard() {
   }
 }
 
-export default async function Dashboard({ searchParams }: { searchParams: Promise<{ error?: string; checkout?: string }> }) {
-  const { error, checkout } = await searchParams;
+export default async function Dashboard({ searchParams }: { searchParams: Promise<{ error?: string; checkout?: string; gmb?: string | string[] }> }) {
+  const { error, checkout, gmb } = await searchParams;
   if (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY) redirect("/login?error=configuration");
   const result = await loadDashboard();
   if (result.status === "unauthenticated") redirect("/login");
+  const gmbCallbackStatus = result.status === "ready" && result.gmbEnabled &&
+    typeof gmb === "string" && gmbCallbackStatuses.has(gmb) &&
+    ((gmb !== "connected" && gmb !== "already_connected") || result.gmbStatus === "connected")
+    ? gmb : undefined;
 
   return (
     <main className="min-h-screen">
@@ -165,6 +211,14 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
           </div>
           <div className="mt-6">
             <WebsiteAuditForm enabled={result.crawlerEnabled} />
+          </div>
+          <div className="mt-6">
+            <GmbDashboard
+              key={`${result.workspace.id}:${result.gmbEnabled}:${result.gmbStatus}:${result.gmbConnectedAt ?? ""}`}
+              enabled={result.gmbEnabled}
+              connectionStatus={result.gmbStatus}
+              callbackStatus={gmbCallbackStatus}
+            />
           </div>
           {result.latestAudit?.audit && (
             <section className="mt-6" aria-label="Latest completed audit">
