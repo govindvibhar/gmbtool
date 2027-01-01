@@ -1,14 +1,14 @@
 "use client";
 
 import * as Sentry from "@sentry/nextjs";
-import { CheckCircle2, ChevronDown, ExternalLink, LoaderCircle, MapPin, Search, ShieldCheck } from "lucide-react";
+import { CheckCircle2, ChevronDown, ExternalLink, LoaderCircle, MapPin, Search, ShieldCheck, Unplug } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useId, useRef, useState } from "react";
 import type { GmbAuditCheck, GmbAuditResult, GmbCheckStatus, GmbSeverity } from "@/lib/gmb/audit";
 import type { GmbAccount, GmbLocationSummary, GmbPage } from "@/lib/gmb/client";
 
 type ConnectionStatus = "connected" | "disconnected" | "reconnect_required" | "unavailable";
-type Action = "connect" | "accounts" | "locations" | "audit";
+type Action = "connect" | "disconnect" | "accounts" | "locations" | "audit";
 type AuditResponse = { locationName: string; audit: GmbAuditResult; auditedAt: string };
 type PageKind = "accounts" | "locations";
 
@@ -21,6 +21,7 @@ interface GmbDashboardProps {
 const buttonClass = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground transition hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
 const secondaryClass = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border bg-card px-4 py-2.5 text-sm font-medium transition hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
 const selectClass = "min-h-11 w-full appearance-none rounded-lg border bg-card py-2.5 pl-3 pr-9 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-60";
+const GOOGLE_PERMISSIONS_URL = "https://myaccount.google.com/connections";
 const ACCOUNT = /^accounts\/[0-9]{1,100}$/;
 const LOCATION = /^locations\/[0-9]{1,100}$/;
 const checkIds = new Set([
@@ -166,7 +167,10 @@ async function post(path: string, body: Record<string, unknown> | null, signal: 
   const response = await fetch(path, {
     method: "POST",
     credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...(path === "/api/gmb/oauth/disconnect" ? { "X-RankPulse-Action": "disconnect-gmb" } : {}),
+    },
     ...(body === null ? {} : { body: JSON.stringify(body) }),
     cache: "no-store",
     redirect: "error",
@@ -226,6 +230,8 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
   const [locationCursor, setLocationCursor] = useState<string | null>(null);
   const [result, setResult] = useState<AuditResponse | null>(null);
   const [showAll, setShowAll] = useState(false);
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [disconnectedNotice, setDisconnectedNotice] = useState(false);
 
   function clearLocations() {
     setLocations([]);
@@ -254,6 +260,12 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
     try {
       await job(controller.signal);
     } catch (failure) {
+      if (action === "disconnect") {
+        clearSelections();
+        setConfirmDisconnect(false);
+        setOverride("unavailable");
+        router.refresh();
+      }
       if (failure instanceof ApiError) {
         if (failure.status === 401) {
           clearSelections();
@@ -288,6 +300,22 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
       if (target.origin !== "https://accounts.google.com" || target.pathname !== "/o/oauth2/v2/auth" ||
           target.username || target.password || target.hash) throw new Error("Invalid Google authorization URL.");
       window.location.assign(target.href);
+    });
+  }
+
+  function disconnect() {
+    if (!confirmDisconnect || (status !== "connected" && status !== "reconnect_required")) return;
+    void execute("disconnect", async (signal) => {
+      const data = object(await post("/api/gmb/oauth/disconnect", null, signal));
+      if (data?.status !== "disconnected" || data.googlePermissionRevoked !== false ||
+          data.googlePermissionsUrl !== GOOGLE_PERMISSIONS_URL) {
+        throw new Error("Invalid GBP disconnect response.");
+      }
+      clearSelections();
+      setConfirmDisconnect(false);
+      setOverride("disconnected");
+      setDisconnectedNotice(true);
+      router.refresh();
     });
   }
 
@@ -330,7 +358,11 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
   }
 
   const busy = pending !== null;
-  const notice = callbackStatus && Object.hasOwn(callbackMessages, callbackStatus) ? callbackMessages[callbackStatus] : null;
+  const notice = disconnectedNotice ? "Google Business Profile disconnected from this workspace." :
+    callbackStatus && Object.hasOwn(callbackMessages, callbackStatus) &&
+      ((callbackStatus !== "connected" && callbackStatus !== "already_connected") || status === "connected")
+      ? callbackMessages[callbackStatus] : null;
+  const canDisconnect = enabled && (status === "connected" || status === "reconnect_required");
   const selectedLocation = locations.find((location) => location.name === locationName);
 
   return (
@@ -343,19 +375,35 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
             <p className="mt-1 text-sm text-muted-foreground">Audit an authorized business listing and see what to improve.</p>
           </div>
         </div>
-        {enabled && status === "connected" && <span className="inline-flex items-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-xs font-semibold text-accent-foreground"><ShieldCheck className="size-4" aria-hidden="true" /> Connected</span>}
+        <div className="flex flex-wrap items-center gap-2">
+          {enabled && status === "connected" && <span className="inline-flex items-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-xs font-semibold text-accent-foreground"><ShieldCheck className="size-4" aria-hidden="true" /> Connected</span>}
+          {canDisconnect && !confirmDisconnect && <button type="button" className={secondaryClass} disabled={busy} onClick={() => { setError(null); setConfirmDisconnect(true); }}><Unplug className="size-4" aria-hidden="true" /> Disconnect Google</button>}
+        </div>
       </div>
 
       {notice && <p role="status" className="mt-4 rounded-lg border bg-background p-3 text-sm">{notice}</p>}
       {error && <p role="alert" className="mt-4 break-words rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">{error}</p>}
 
-      {!enabled ? <p className="mt-5 rounded-lg bg-muted p-4 text-sm text-muted-foreground">Google Business Profile integration is not enabled yet.</p> :
+      {canDisconnect && confirmDisconnect ? (
+        <div className="mt-5 space-y-3 rounded-xl border border-destructive/30 bg-background p-4" role="group" aria-labelledby="gmb-disconnect-title">
+          <h3 id="gmb-disconnect-title" className="font-semibold">Disconnect this workspace?</h3>
+          <p className="text-sm text-muted-foreground">RankPulse will remove its saved Google connection and clear your current business selection and audit results. Your Google Business Profile itself will not be deleted or changed.</p>
+          <p className="text-sm text-muted-foreground">To remove the app&apos;s Google permissions entirely, visit your Google Account settings after disconnecting. This may affect other connections to the same Google app.</p>
+          <div className="flex flex-col-reverse gap-2 sm:flex-row">
+            <button type="button" className={secondaryClass} disabled={busy} onClick={() => setConfirmDisconnect(false)}>Keep connected</button>
+            <button type="button" className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-destructive px-4 py-2.5 text-sm font-semibold text-white hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={disconnect}>
+              {pending === "disconnect" ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <Unplug className="size-4" aria-hidden="true" />} {pending === "disconnect" ? "Disconnecting…" : "Confirm disconnect"}
+            </button>
+          </div>
+        </div>
+      ) : !enabled ? <p className="mt-5 rounded-lg bg-muted p-4 text-sm text-muted-foreground">Google Business Profile integration is not enabled yet.</p> :
         status === "unavailable" ? <div className="mt-5 space-y-3"><p className="text-sm text-muted-foreground">Connection status is unavailable. Reload to check your Google connection.</p><button type="button" className={secondaryClass} onClick={() => { clearSelections(); setOverride(null); setError(null); router.refresh(); }}>Refresh connection status</button></div> :
         status !== "connected" ? (
           <div className="mt-5 rounded-xl border bg-background p-4">
             <p className="text-sm font-medium">{status === "reconnect_required" ? "Reconnect your Google account" : "Connect your Google account"}</p>
             <p className="mt-2 text-sm text-muted-foreground">Choose the Google account you use to manage your Business Profile. RankPulse will request permission to access the listings you manage. This audit does not edit your profile.</p>
             <button type="button" onClick={connect} disabled={busy} className={`mt-4 w-full sm:w-auto ${buttonClass}`}>{pending === "connect" ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <ExternalLink className="size-4" aria-hidden="true" />}{status === "reconnect_required" ? "Reconnect Google" : "Connect Google"}</button>
+            <p className="mt-3 text-xs text-muted-foreground"><a href={GOOGLE_PERMISSIONS_URL} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 font-medium text-primary underline underline-offset-4">Manage Google app permissions <ExternalLink className="size-3" aria-hidden="true" /></a></p>
           </div>
         ) : (
           <div className="mt-5 space-y-5">
