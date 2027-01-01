@@ -35,6 +35,7 @@ interface GmbDashboardProps {
   replyPublishEnabled?: boolean;
   postScheduleEnabled?: boolean;
   postDeleteEnabled?: boolean;
+  postRepublishEnabled?: boolean;
 }
 
 const buttonClass = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground transition hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
@@ -477,7 +478,7 @@ function Score({ audit }: { audit: GmbAuditResult }) {
   );
 }
 
-export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyPublishEnabled = false, postScheduleEnabled = false, postDeleteEnabled = false }: GmbDashboardProps) {
+export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyPublishEnabled = false, postScheduleEnabled = false, postDeleteEnabled = false, postRepublishEnabled = false }: GmbDashboardProps) {
   const router = useRouter();
   const accountId = useId();
   const locationId = useId();
@@ -1001,6 +1002,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
                 locationName={locationName}
                 locationTitle={selectedLocation.title || "Selected business"}
                 deleteEnabled={postDeleteEnabled}
+                republishEnabled={postRepublishEnabled}
                 disabled={pending !== null || schedulerBusy || confirmDisconnect}
                 onBusyChange={onPostManagerBusyChange}
                 onConnectionChanged={onPostConnectionChanged}
