@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { useId, useRef, useState } from "react";
 import { GmbPostScheduler } from "@/components/gmb-post-scheduler";
 import { GmbPostManager } from "@/components/gmb-post-manager";
+import { GmbPerformanceReport } from "@/components/gmb-performance-report";
 import type { GmbAuditCheck, GmbAuditResult, GmbCheckStatus, GmbSeverity } from "@/lib/gmb/audit";
 import type { GmbAccount, GmbLocationSummary, GmbPage } from "@/lib/gmb/client";
 import type { GmbFixDraft, GmbFixField } from "@/lib/gmb/fix-draft";
@@ -487,6 +488,8 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
   const [schedulerBusy, setSchedulerBusy] = useState(false);
   const postManagerInFlight = useRef(false);
   const [postManagerBusy, setPostManagerBusy] = useState(false);
+  const performanceInFlight = useRef(false);
+  const [performanceBusy, setPerformanceBusy] = useState(false);
   const [override, setOverride] = useState<ConnectionStatus | null>(null);
   const status = override ?? connectionStatus;
   const [pending, setPending] = useState<Action | null>(null);
@@ -564,6 +567,18 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
     setPostManagerBusy(next);
   }
 
+  function onPerformanceBusyChange(next: boolean) {
+    performanceInFlight.current = next;
+    setPerformanceBusy(next);
+  }
+
+  function onPerformanceConnectionChanged() {
+    clearSelections();
+    setOverride("unavailable");
+    setError("Your Google connection changed or needs attention. Refresh the connection status and reconnect if needed.");
+    router.refresh();
+  }
+
   function onPostConnectionChanged() {
     clearSelections();
     setOverride("unavailable");
@@ -572,7 +587,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
   }
 
   async function execute(action: Action, job: (signal: AbortSignal) => Promise<void>) {
-    if (!enabled || inFlight.current || schedulerInFlight.current || postManagerInFlight.current) return;
+    if (!enabled || inFlight.current || schedulerInFlight.current || postManagerInFlight.current || performanceInFlight.current) return;
     inFlight.current = true;
     setPending(action);
     setError(null);
@@ -896,7 +911,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
     );
   }
 
-  const busy = pending !== null || schedulerBusy || postManagerBusy;
+  const busy = pending !== null || schedulerBusy || postManagerBusy || performanceBusy;
   const notice = disconnectedNotice ? "Google Business Profile disconnected from this workspace." :
     callbackStatus && Object.hasOwn(callbackMessages, callbackStatus) &&
       ((callbackStatus !== "connected" && callbackStatus !== "already_connected") || status === "connected")
@@ -983,6 +998,16 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
                 <button type="button" disabled={busy || !locationName} onClick={runAudit} className={`w-full sm:w-auto ${buttonClass}`}>{pending === "audit" ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <Search className="size-4" aria-hidden="true" />} {pending === "audit" ? "Auditing profile…" : "Run 12-point audit"}</button>
               </div>
             )}
+            {selectedLocation && ACCOUNT.test(accountName) && LOCATION.test(locationName) && (
+              <GmbPerformanceReport
+                key={"performance:" + accountName + "/" + locationName}
+                locationName={locationName}
+                locationTitle={selectedLocation.title || "Selected business"}
+                disabled={pending !== null || schedulerBusy || postManagerBusy || confirmDisconnect}
+                onBusyChange={onPerformanceBusyChange}
+                onConnectionChanged={onPerformanceConnectionChanged}
+              />
+            )}
             {postScheduleEnabled && selectedLocation && ACCOUNT.test(accountName) && LOCATION.test(locationName) && (
               <GmbPostScheduler
                 key={"scheduler:" + accountName + "/" + locationName}
@@ -990,7 +1015,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
                 accountName={accountName}
                 locationName={locationName}
                 locationTitle={selectedLocation.title || "Selected business"}
-                disabled={pending !== null || postManagerBusy || confirmDisconnect}
+                disabled={pending !== null || postManagerBusy || performanceBusy || confirmDisconnect}
                 onBusyChange={onSchedulerBusyChange}
                 onConnectionChanged={onPostConnectionChanged}
               />
@@ -1003,7 +1028,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
                 locationTitle={selectedLocation.title || "Selected business"}
                 deleteEnabled={postDeleteEnabled}
                 republishEnabled={postRepublishEnabled}
-                disabled={pending !== null || schedulerBusy || confirmDisconnect}
+                disabled={pending !== null || schedulerBusy || performanceBusy || confirmDisconnect}
                 onBusyChange={onPostManagerBusyChange}
                 onConnectionChanged={onPostConnectionChanged}
               />
