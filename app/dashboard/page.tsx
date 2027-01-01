@@ -165,6 +165,7 @@ async function loadDashboard() {
       crawlerEnabled,
       gmbEnabled,
       gmbReplyPublishEnabled: gmbEnabled && gmbStatus === "connected" && process.env.GMB_REPLY_PUBLISH_ENABLED === "true",
+      gmbPostScheduleEnabled: gmbEnabled && gmbStatus === "connected" && process.env.GMB_POST_SCHEDULE_ENABLED === "true",
       gmbStatus,
       gmbConnectedAt,
       auditHistoryError,
@@ -215,9 +216,10 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
           </div>
           <div className="mt-6">
             <GmbDashboard
-              key={`${result.workspace.id}:${result.gmbEnabled}:${result.gmbReplyPublishEnabled}:${result.gmbStatus}:${result.gmbConnectedAt ?? ""}`}
+              key={`${result.workspace.id}:${result.gmbEnabled}:${result.gmbReplyPublishEnabled}:${result.gmbPostScheduleEnabled}:${result.gmbStatus}:${result.gmbConnectedAt ?? ""}`}
               enabled={result.gmbEnabled}
               replyPublishEnabled={result.gmbReplyPublishEnabled}
+              postScheduleEnabled={result.gmbPostScheduleEnabled}
               connectionStatus={result.gmbStatus}
               callbackStatus={gmbCallbackStatus}
             />
