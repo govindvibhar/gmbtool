@@ -1,11 +1,12 @@
 "use client";
 
 import * as Sentry from "@sentry/nextjs";
-import { Copy, ExternalLink, FileText, LoaderCircle, RefreshCw, Sparkles, Trash2 } from "lucide-react";
+import { Copy, ExternalLink, FileText, LoaderCircle, RefreshCw, Send, Sparkles, Trash2 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useId, useRef, useState } from "react";
 import type { GmbPostPage, GmbPostSummary } from "@/lib/gmb/post-list";
 import type { GmbPostDeleteInput } from "@/lib/gmb/post-delete";
+import type { GmbPostRepublishInput, GmbPostRepublishResult } from "@/lib/gmb/post-republish";
 import type { GmbPostState } from "@/lib/gmb/posts";
 import type { GmbPostRewritePreferences, GmbPostRewriteFallback } from "@/lib/gmb/post-rewrite";
 import { assessRejectedGmbPost, createGmbPostFixDraft, GMB_POST_HELP_URL, GMB_POST_POLICY_URL, hasUnfilledPostPlaceholders, type GmbPostFixLanguage, type GmbPostFixTopic } from "@/lib/gmb/post-fix";
@@ -15,6 +16,7 @@ type Props = {
   locationName: string;
   locationTitle: string;
   deleteEnabled?: boolean;
+  republishEnabled?: boolean;
   disabled?: boolean;
   onBusyChange?: (busy: boolean) => void;
   onConnectionChanged?: () => void;
@@ -101,6 +103,15 @@ function parseDeleted(data: unknown, input: GmbPostDeleteInput): void {
       result.postId !== input.postId) throw new Error("Deletion was not confirmed.");
 }
 
+function parseRepublished(data: unknown, input: GmbPostRepublishInput): GmbPostRepublishResult {
+  const result = record(data);
+  const updatedAt = timestamp(result.updatedAt);
+  if (result.status !== "updated" || result.accountName !== input.accountName || result.locationName !== input.locationName ||
+      result.postId !== input.postId || !updatedAt || updatedAt === input.expectedUpdatedAt ||
+      (result.state !== null && (typeof result.state !== "string" || !Object.hasOwn(states, result.state)))) throw new Error("Post update was not confirmed.");
+  return { status: "updated", postId: input.postId, updatedAt, state: result.state as GmbPostState | null };
+}
+
 function versionKey(post: GmbPostSummary): string {
   return `${post.postId}:${post.updatedAt ?? ""}`;
 }
@@ -109,14 +120,24 @@ function canDelete(post: GmbPostSummary): boolean {
   return post.state === "REJECTED" && post.updatedAt !== null && POST_ID.test(post.postId);
 }
 
+function canRepublish(post: GmbPostSummary): boolean {
+  return canDelete(post) && (post.topic === "STANDARD" || post.topic === "OFFER" || post.topic === "EVENT");
+}
+
+function validReplacement(summary: string, post: GmbPostSummary): boolean {
+  return Boolean(summary) && summary === summary.trim() && summary.length <= 1500 &&
+    summary !== post.summary?.trim() && !hasUnfilledPostPlaceholders(summary) &&
+    !/[<>\x00-\x09\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(summary);
+}
+
 function displayTime(value: string): string {
   return new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
-async function api(path: "list" | "delete" | "rewrite", payload: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
+async function api(path: "list" | "delete" | "rewrite" | "republish", payload: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
   const response = await fetch(`/api/gmb/posts/${path}`, {
     method: "POST", cache: "no-store", credentials: "same-origin", redirect: "error",
-    headers: { "Content-Type": "application/json", "X-RankPulse-Action": path === "list" ? "list-gmb-posts" : path === "delete" ? "delete-rejected-gmb-post" : "rewrite-gmb-post" },
+    headers: { "Content-Type": "application/json", "X-RankPulse-Action": path === "list" ? "list-gmb-posts" : path === "delete" ? "delete-rejected-gmb-post" : path === "republish" ? "republish-rejected-gmb-post" : "rewrite-gmb-post" },
     signal, body: JSON.stringify(payload),
   });
   const data: unknown = await response.json();
@@ -146,10 +167,14 @@ function parseRewrite(data: unknown, preferences: GmbPostRewritePreferences): Re
   return { source: "gemini", draft };
 }
 
-function PostFixEditor({ post, busy, rewriting, onClose, onRewrite }: {
+function PostFixEditor({ post, locationTitle, busy, rewriting, republishing, republishEnabled, onClose, onRewrite, onRepublish }: {
   post: GmbPostSummary;
+  locationTitle: string;
   busy: boolean;
   rewriting: boolean;
+  republishing: boolean;
+  republishEnabled: boolean;
+  onRepublish: (post: GmbPostSummary, summary: string, confirmed: true) => void;
   onClose: () => void;
   onRewrite: (preferences: GmbPostRewritePreferences, receive: (result: RewriteResult) => void) => void;
 }) {
@@ -158,6 +183,7 @@ function PostFixEditor({ post, busy, rewriting, onClose, onRewrite }: {
   const [language, setLanguage] = useState<GmbPostFixLanguage>(() => /^hi(?:-|$)/i.test(post.languageCode ?? "") ? "hi" : "en");
   const [draft, setDraft] = useState(() => topic ? createGmbPostFixDraft(topic, language).draft : "");
   const [verified, setVerified] = useState(false);
+  const [publishApproved, setPublishApproved] = useState(false);
   const [copyStatus, setCopyStatus] = useState<"copied" | "failed" | null>(null);
   const [selectedIssues, setSelectedIssues] = useState<RewriteIssue[]>([]);
   const [aiResult, setAiResult] = useState<RewriteResult | null>(null);
@@ -167,6 +193,8 @@ function PostFixEditor({ post, busy, rewriting, onClose, onRewrite }: {
   const complete = Boolean(draft.trim()) && draft.trim().length <= 1500 &&
     !hasUnfilledPostPlaceholders(draft) && !/[<>\x00-\x09\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(draft);
   const canCopy = !busy && complete && verified;
+  const eligibleToRepublish = republishEnabled && canRepublish(post);
+  const canSubmit = canCopy && eligibleToRepublish && publishApproved && validReplacement(draft.trim(), post);
 
   function changeLanguage(next: GmbPostFixLanguage) {
     if (busy || !topic || next === language) return;
@@ -175,6 +203,7 @@ function PostFixEditor({ post, busy, rewriting, onClose, onRewrite }: {
     setDraftSource("local_template");
     setAiResult(null);
     setVerified(false);
+    setPublishApproved(false);
     setCopyStatus(null);
   }
 
@@ -190,6 +219,7 @@ function PostFixEditor({ post, busy, rewriting, onClose, onRewrite }: {
     setDraftSource("gemini");
     setAiResult(null);
     setVerified(false);
+    setPublishApproved(false);
     setCopyStatus(null);
   }
 
@@ -210,7 +240,7 @@ function PostFixEditor({ post, busy, rewriting, onClose, onRewrite }: {
         <h4 className="flex items-center gap-2 text-sm font-semibold"><Sparkles className="size-4 text-primary" aria-hidden="true" /> Fix &amp; rewrite</h4>
         <button type="button" className={secondaryClass} onClick={onClose} disabled={busy}>Close rewrite</button>
       </div>
-      <p className="text-xs text-muted-foreground">Local policy checks only. Google does not provide the exact rejection reason here. Optional AI template generation sends only the selected checklist categories, language and post type; never the original post or your edited draft. No Google changes are made.</p>
+      <p className="text-xs text-muted-foreground">Local policy checks only. Google does not provide the exact rejection reason here. Optional AI template generation sends only the selected checklist categories, language and post type; never the original post or your edited draft. Generating or copying a draft does not change Google.</p>
       <div className="space-y-2">
         <h5 className="text-sm font-semibold">Potential issues and review checklist</h5>
         <ul className="space-y-2">
@@ -241,7 +271,7 @@ function PostFixEditor({ post, busy, rewriting, onClose, onRewrite }: {
           {aiResult?.source === "gemini" && <div className="space-y-2">
             <p className="text-sm font-medium">AI template preview</p>
             <p className="whitespace-pre-wrap break-words rounded-lg bg-muted p-3 text-sm">{aiResult.draft}</p>
-            <p className="text-xs text-muted-foreground">Using this template replaces the current draft. Fill the placeholders and review it again before copying.</p>
+            <p className="text-xs text-muted-foreground">Using this template replaces the current draft. Fill the placeholders and review it again before copying or submitting.</p>
             <button type="button" className={buttonClass} disabled={busy} onClick={useAi}>Use AI template</button>
             <button type="button" className={secondaryClass} disabled={busy} onClick={() => setAiResult(null)}>Discard AI template</button>
           </div>}
@@ -250,30 +280,41 @@ function PostFixEditor({ post, busy, rewriting, onClose, onRewrite }: {
           <label htmlFor={editorId + "-draft"} className="block text-sm font-medium">Post draft <span className="font-normal text-muted-foreground">({draftSource === "gemini" ? "AI template" : "Local template"})</span></label>
           <textarea id={editorId + "-draft"} value={draft} maxLength={1500} rows={6} disabled={busy}
             className="w-full resize-y rounded-lg border bg-background p-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2"
-            onChange={(event) => { setDraft(event.target.value); setVerified(false); setCopyStatus(null); }} />
+            onChange={(event) => { setDraft(event.target.value); setVerified(false); setPublishApproved(false); setCopyStatus(null); }} />
           <p className="text-right text-xs text-muted-foreground">{draft.length}/1500</p>
         </div>
-        {hasUnfilledPostPlaceholders(draft) && <p className="text-xs font-medium text-amber-700 dark:text-amber-300">Replace all bracketed placeholders before copying the finished post.</p>}
+        {hasUnfilledPostPlaceholders(draft) && <p className="text-xs font-medium text-amber-700 dark:text-amber-300">Replace all bracketed placeholders before copying or submitting the finished post.</p>}
         {!complete && !hasUnfilledPostPlaceholders(draft) && <p className="text-xs text-muted-foreground">Enter valid plain text, from 1 to 1,500 characters.</p>}
         <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground">{verification.map((item) => <li key={item}>{item}</li>)}</ul>
-        <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-primary" checked={verified} disabled={busy || !complete} onChange={(event) => { setVerified(event.target.checked); setCopyStatus(null); }} /><span>I checked the facts and relevant Google policies, replaced the placeholders, and reviewed this draft.</span></label>
+        <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-primary" checked={verified} disabled={busy || !complete} onChange={(event) => { setVerified(event.target.checked); setPublishApproved(false); setCopyStatus(null); }} /><span>I checked the facts and relevant Google policies, replaced the placeholders, and reviewed this draft.</span></label>
         <div className="flex flex-col gap-2 sm:flex-row">
           <button type="button" className={buttonClass} disabled={!canCopy} onClick={() => void copyDraft()}><Copy className="size-4" aria-hidden="true" /> Copy finished draft</button>
           <a href="https://business.google.com/" target="_blank" rel="noopener noreferrer" className={secondaryClass}>Open Google to review <ExternalLink className="size-4" aria-hidden="true" /></a>
         </div>
+        {republishEnabled && !eligibleToRepublish && <p className="text-xs text-muted-foreground">Direct updating requires a supported rejected post with a verified version.</p>}
+        {eligibleToRepublish && <div className="space-y-3 rounded-lg border bg-background p-3">
+          <h5 className="text-sm font-semibold">Fix &amp; republish</h5>
+          <p className="break-words text-sm">Business: <strong>{locationTitle}</strong>. Post reference: <span className="break-all">{post.postId}</span>.</p>
+          <p className="text-xs text-muted-foreground">Send the reviewed text to Google to update this existing post. Its media, action links, event or offer details are unchanged. Check the full post in Google first. Editing may affect an active appeal. Google may still reject the update; approval is not guaranteed. Avoid editing the same post in Google at the same time.</p>
+          {complete && draft.trim() === post.summary?.trim() && <p className="text-xs text-muted-foreground">Change the original post text before submitting.</p>}
+          <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-primary" checked={publishApproved} disabled={!canCopy || !validReplacement(draft.trim(), post)} onChange={(event) => setPublishApproved(event.target.checked)} /><span>I manage this business, reviewed the full post in Google including unchanged content, and approve sending this exact corrected text to Google.</span></label>
+          <button type="button" className={buttonClass + " w-full sm:w-auto"} disabled={!canSubmit} onClick={() => { if (canSubmit) { setPublishApproved(false); onRepublish(post, draft.trim(), true); } }}>
+            {republishing ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <Send className="size-4" aria-hidden="true" />}{republishing ? "Updating in Google…" : "Fix & republish"}
+          </button>
+        </div>}
         {copyStatus && <p role="status" className="text-xs text-muted-foreground">{copyStatus === "copied" ? "Draft copied. Review the complete post, including media and action links, in Google before publishing." : "Clipboard unavailable. Select the text and copy it manually."}</p>}
       </div> : <p className="rounded-lg border bg-background p-3 text-sm text-muted-foreground">This post type is not supported by the rewrite editor. Review and correct it directly in Google.</p>}
     </section>
   );
 }
 
-export function GmbPostManager({ accountName, locationName, locationTitle, deleteEnabled = false, disabled = false, onBusyChange, onConnectionChanged }: Props) {
+export function GmbPostManager({ accountName, locationName, locationTitle, deleteEnabled = false, republishEnabled = false, disabled = false, onBusyChange, onConnectionChanged }: Props) {
   const id = useId();
   const router = useRouter();
   const [page, setPage] = useState<PostsPage | null>(null);
   const [pageNumber, setPageNumber] = useState(1);
   const [filter, setFilter] = useState<Filter>("all");
-  const [pending, setPending] = useState<"list" | "delete" | "rewrite" | null>(null);
+  const [pending, setPending] = useState<"list" | "delete" | "rewrite" | "republish" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [selectedVersion, setSelectedVersion] = useState<string | null>(null);
@@ -290,7 +331,7 @@ export function GmbPostManager({ accountName, locationName, locationTitle, delet
     setApproved(false);
   }
 
-  async function execute(action: "list" | "delete" | "rewrite", run: (signal: AbortSignal) => Promise<void>) {
+  async function execute(action: "list" | "delete" | "rewrite" | "republish", run: (signal: AbortSignal) => Promise<void>) {
     if (busy || inFlight.current) return;
     inFlight.current = true;
     setPending(action);
@@ -298,11 +339,12 @@ export function GmbPostManager({ accountName, locationName, locationTitle, delet
     setNotice(null);
     onBusyChange?.(true);
     const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), action === "delete" ? 65000 : 40000);
+    const mutating = action === "delete" || action === "republish";
+    const timeout = window.setTimeout(() => controller.abort(), mutating ? 65000 : 40000);
     try {
       await run(controller.signal);
     } catch (failure) {
-      if (action === "delete") setNeedsRefresh(true);
+      if (mutating) setNeedsRefresh(true);
       if (failure instanceof ApiError) {
         if (failure.status === 401) {
           setPage(null);
@@ -313,10 +355,10 @@ export function GmbPostManager({ accountName, locationName, locationTitle, delet
           setPage(null);
           onConnectionChanged?.();
         }
-        setError(action === "delete" ? `${failure.message} Verify the post directly in Google before making another deletion request.` : failure.message);
+        setError(mutating ? `${failure.message} Verify the post directly in Google before making another change.` : failure.message);
       } else {
-        Sentry.captureException(new Error(action === "delete" ? "GBP post deletion response unconfirmed." : action === "rewrite" ? "GBP post rewrite request failed." : "GBP post list request failed."));
-        setError(action === "delete" ? "Deletion was not confirmed. Check Google before making another request." : action === "rewrite" ? "Unable to generate an AI template. Your current draft is unchanged." : "Unable to load Google posts. Please try again.");
+        Sentry.captureException(new Error(action === "delete" ? "GBP post deletion response unconfirmed." : action === "republish" ? "GBP post update response unconfirmed." : action === "rewrite" ? "GBP post rewrite request failed." : "GBP post list request failed."));
+        setError(action === "delete" ? "Deletion was not confirmed. Check Google before making another request." : action === "republish" ? "Update was not confirmed. Check Google before making another request." : action === "rewrite" ? "Unable to generate an AI template. Your current draft is unchanged." : "Unable to load Google posts. Please try again.");
       }
     } finally {
       window.clearTimeout(timeout);
@@ -365,6 +407,25 @@ export function GmbPostManager({ accountName, locationName, locationTitle, delet
     });
   }
 
+  function republish(post: GmbPostSummary, summary: string, confirmed: true) {
+    const version = versionKey(post);
+    if (!republishEnabled || busy || inFlight.current || needsRefresh || selectedVersion !== null ||
+        fixVersion !== version || attempted.has(version) || confirmed !== true ||
+        !canRepublish(post) || !post.updatedAt || !validReplacement(summary, post) ||
+        (post.topic !== "STANDARD" && post.topic !== "EVENT" && post.topic !== "OFFER") ||
+        !page?.items.some((item) => versionKey(item) === version && canRepublish(item) && item.topic === post.topic && item.summary === post.summary)) return;
+    const input: GmbPostRepublishInput = { accountName, locationName, postId: post.postId, expectedUpdatedAt: post.updatedAt, expectedTopic: post.topic, approvedSummary: summary, confirmed: true };
+    setAttempted((previous) => new Set(previous).add(version));
+    void execute("republish", async (signal) => {
+      const updated = parseRepublished(await api("republish", { ...input }, signal), input);
+      setPage((current) => current ? { ...current, items: current.items.map((item) => versionKey(item) === version ? { ...item, state: updated.state, updatedAt: updated.updatedAt, summary } : item), nextPageToken: null } : null);
+      setFixVersion(null);
+      setFilter("all");
+      setNeedsRefresh(true);
+      setNotice(`Google confirmed the text update. Returned status: ${updated.state ? states[updated.state].label : "Unavailable"}. Reload posts for the latest status.`);
+    });
+  }
+
   const items = page?.items.filter((post) => filter === "all" || (filter === "unknown" ? post.state === null : post.state === filter)) ?? [];
   const rejectedCount = page?.items.filter((post) => post.state === "REJECTED").length ?? 0;
 
@@ -402,7 +463,7 @@ export function GmbPostManager({ accountName, locationName, locationTitle, delet
           </div>
         </div>
         <p className="text-xs text-muted-foreground">Page {pageNumber} · Loaded {displayTime(page.fetchedAt)}. Filters apply to this page only.</p>
-        {needsRefresh && <p className="text-sm text-muted-foreground">Reload the list before deleting another post or moving to the next page.</p>}
+        {needsRefresh && <p className="text-sm text-muted-foreground">Reload the list before changing another post or moving to the next page.</p>}
         {!items.length ? <p className="rounded-lg border bg-background p-4 text-sm text-muted-foreground">No matching posts on this page.</p> :
           <ul className="space-y-3">
             {items.map((post) => {
@@ -425,9 +486,9 @@ export function GmbPostManager({ accountName, locationName, locationTitle, delet
                     <p className="text-xs text-muted-foreground">Review the <a href="https://support.google.com/business/answer/7213077" target="_blank" rel="noopener noreferrer" className="text-primary underline">Google post policies</a> and inspect the full post before deciding whether to revise or delete it.</p>
                     <a href="https://business.google.com/" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-sm font-medium text-primary underline">Check post in Google <ExternalLink className="size-3.5" aria-hidden="true" /></a>
                     {fixVersion !== version && <button type="button" className={secondaryClass} disabled={busy || needsRefresh || fixVersion !== null || selectedVersion !== null} onClick={() => setFixVersion(version)}><Sparkles className="size-4 text-primary" aria-hidden="true" /> Fix &amp; rewrite</button>}
-                    {fixVersion === version && <PostFixEditor key={version} post={post} busy={busy || needsRefresh} rewriting={pending === "rewrite"} onClose={() => setFixVersion(null)} onRewrite={rewrite} />}
+                    {fixVersion === version && <PostFixEditor key={version} post={post} locationTitle={locationTitle} busy={busy || needsRefresh} rewriting={pending === "rewrite"} republishing={pending === "republish"} republishEnabled={republishEnabled && (!attempted.has(version) || pending === "republish")} onClose={() => setFixVersion(null)} onRewrite={rewrite} onRepublish={republish} />}
                     {deleteEnabled && !eligible && <p className="text-xs text-muted-foreground">Deletion is unavailable without a verified post version.</p>}
-                    {deleteEnabled && attempted.has(version) && <p className="text-xs text-muted-foreground">Deletion of this version was already attempted. Check the post in Google before taking further action.</p>}
+                    {(deleteEnabled || republishEnabled) && attempted.has(version) && <p className="text-xs text-muted-foreground">A change to this version was already attempted. Check the post in Google before taking further action.</p>}
                     {deleteEnabled && eligible && !attempted.has(version) && !selected && <button type="button" className={secondaryClass} disabled={busy || needsRefresh || selectedVersion !== null || fixVersion !== null} onClick={() => { setSelectedVersion(version); setApproved(false); }}><Trash2 className="size-4 text-destructive" aria-hidden="true" /> Review deletion</button>}
                     {deleteEnabled && eligible && selected && <div className="space-y-3 rounded-lg border border-destructive/40 p-3">
                       <h4 className="text-sm font-semibold">Permanently delete this rejected post?</h4>
@@ -450,7 +511,7 @@ export function GmbPostManager({ accountName, locationName, locationTitle, delet
           {needsRefresh && <button type="button" className={buttonClass} disabled={busy} onClick={() => load()}>Refresh posts</button>}
         </div>
       </>}
-      {pending === "delete" && <p role="status" className="flex items-center gap-2 text-sm"><LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> Waiting for Google confirmation…</p>}
+      {(pending === "delete" || pending === "republish") && <p role="status" className="flex items-center gap-2 text-sm"><LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> Waiting for Google confirmation…</p>}
       <a href="https://business.google.com/" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-sm text-primary underline">Manage posts in Google <ExternalLink className="size-3.5" aria-hidden="true" /></a>
     </section>
   );
