@@ -8,6 +8,8 @@ import { GmbPostScheduler } from "@/components/gmb-post-scheduler";
 import { GmbPostManager } from "@/components/gmb-post-manager";
 import { GmbPerformanceReport } from "@/components/gmb-performance-report";
 import { GmbLocationDirectory } from "@/components/gmb-location-directory";
+import { GmbActionChecklist, parseGmbActionPlan } from "@/components/gmb-action-checklist";
+import type { GmbActionPlan } from "@/lib/gmb/action-plan";
 import type { GmbAuditCheck, GmbAuditResult, GmbCheckStatus, GmbSeverity } from "@/lib/gmb/audit";
 import type { GmbAccount, GmbLocationSummary, GmbPage } from "@/lib/gmb/client";
 import type { GmbFixDraft, GmbFixField } from "@/lib/gmb/fix-draft";
@@ -27,7 +29,7 @@ type ReviewEditor = {
 type ReviewsResponse = GmbReviewPage & { fetchedAt: string };
 type ReplyFilter = "all" | "replied" | "unreplied";
 type RatingFilter = "all" | "1" | "2" | "3" | "4" | "5" | "unknown";
-type AuditResponse = { locationName: string; audit: GmbAuditResult; auditedAt: string };
+type AuditResponse = { locationName: string; audit: GmbAuditResult; auditedAt: string; actionPlan: GmbActionPlan | null };
 type PageKind = "accounts" | "locations";
 
 interface GmbDashboardProps {
@@ -176,23 +178,25 @@ function parseAudit(data: unknown, expectedName: string): AuditResponse {
   const issues = checks.filter((check) => check.status === "issue" || check.status === "review").sort((a, b) =>
     Number(a.status === "review") - Number(b.status === "review") ||
     severityOrder[a.severity ?? "low"] - severityOrder[b.severity ?? "low"] || b.weight - a.weight);
+  const parsedAudit: GmbAuditResult = {
+    version: 1,
+    score: audit.score === null ? null : integer(audit.score, 100),
+    coveragePercent: integer(audit.coveragePercent, 100),
+    assessedChecks: count("pass") + count("issue"),
+    totalChecks: 12,
+    passedChecks: count("pass"),
+    issueCount: count("issue"),
+    reviewCount: count("review"),
+    unknownCount: count("unknown"),
+    notApplicableCount: count("not_applicable"),
+    checks,
+    issues,
+  };
   return {
     locationName: expectedName,
     auditedAt: value.auditedAt,
-    audit: {
-      version: 1,
-      score: audit.score === null ? null : integer(audit.score, 100),
-      coveragePercent: integer(audit.coveragePercent, 100),
-      assessedChecks: count("pass") + count("issue"),
-      totalChecks: 12,
-      passedChecks: count("pass"),
-      issueCount: count("issue"),
-      reviewCount: count("review"),
-      unknownCount: count("unknown"),
-      notApplicableCount: count("not_applicable"),
-      checks,
-      issues,
-    },
+    audit: parsedAudit,
+    actionPlan: value.actionPlanStatus === "ready" ? parseGmbActionPlan(value.actionPlan, parsedAudit, value.auditedAt) : null,
   };
 }
 
@@ -491,6 +495,8 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
   const [postManagerBusy, setPostManagerBusy] = useState(false);
   const performanceInFlight = useRef(false);
   const [performanceBusy, setPerformanceBusy] = useState(false);
+  const checklistInFlight = useRef(false);
+  const [checklistBusy, setChecklistBusy] = useState(false);
   const [override, setOverride] = useState<ConnectionStatus | null>(null);
   const status = override ?? connectionStatus;
   const [pending, setPending] = useState<Action | null>(null);
@@ -574,6 +580,11 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
     setPerformanceBusy(next);
   }
 
+  function onChecklistBusyChange(next: boolean) {
+    checklistInFlight.current = next;
+    setChecklistBusy(next);
+  }
+
   function onPerformanceConnectionChanged() {
     clearSelections();
     setOverride("unavailable");
@@ -589,7 +600,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
   }
 
   async function execute(action: Action, job: (signal: AbortSignal) => Promise<void>) {
-    if (!enabled || inFlight.current || schedulerInFlight.current || postManagerInFlight.current || performanceInFlight.current) return;
+    if (!enabled || inFlight.current || schedulerInFlight.current || postManagerInFlight.current || performanceInFlight.current || checklistInFlight.current) return;
     inFlight.current = true;
     setPending(action);
     setError(null);
@@ -673,7 +684,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
 
   function selectLocation(next: string) {
     if (status !== "connected" || !enabled || confirmDisconnect || inFlight.current || schedulerInFlight.current ||
-        postManagerInFlight.current || performanceInFlight.current || !LOCATION.test(next) || next === locationName ||
+        postManagerInFlight.current || performanceInFlight.current || checklistInFlight.current || !LOCATION.test(next) || next === locationName ||
         !locations.some((location) => location.name === next)) return;
     setLocationName(next);
     setResult(null);
@@ -702,7 +713,9 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
   }
 
   function runAudit() {
-    if (status !== "connected" || !LOCATION.test(locationName) || !locations.some((location) => location.name === locationName)) return;
+    if (status !== "connected" || !enabled || confirmDisconnect || inFlight.current || schedulerInFlight.current ||
+        postManagerInFlight.current || performanceInFlight.current || checklistInFlight.current ||
+        !LOCATION.test(locationName) || !locations.some((location) => location.name === locationName)) return;
     setResult(null);
     setShowAll(false);
     clearDrafts();
@@ -926,7 +939,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
     );
   }
 
-  const busy = pending !== null || schedulerBusy || postManagerBusy || performanceBusy;
+  const busy = pending !== null || schedulerBusy || postManagerBusy || performanceBusy || checklistBusy;
   const notice = disconnectedNotice ? "Google Business Profile disconnected from this workspace." :
     callbackStatus && Object.hasOwn(callbackMessages, callbackStatus) &&
       ((callbackStatus !== "connected" && callbackStatus !== "already_connected") || status === "connected")
@@ -1020,7 +1033,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
                 key={"performance:" + accountName + "/" + locationName}
                 locationName={locationName}
                 locationTitle={selectedLocation.title || "Selected business"}
-                disabled={pending !== null || schedulerBusy || postManagerBusy || confirmDisconnect}
+                disabled={pending !== null || schedulerBusy || postManagerBusy || checklistBusy || confirmDisconnect}
                 onBusyChange={onPerformanceBusyChange}
                 onConnectionChanged={onPerformanceConnectionChanged}
               />
@@ -1032,7 +1045,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
                 accountName={accountName}
                 locationName={locationName}
                 locationTitle={selectedLocation.title || "Selected business"}
-                disabled={pending !== null || postManagerBusy || performanceBusy || confirmDisconnect}
+                disabled={pending !== null || postManagerBusy || performanceBusy || checklistBusy || confirmDisconnect}
                 onBusyChange={onSchedulerBusyChange}
                 onConnectionChanged={onPostConnectionChanged}
               />
@@ -1045,7 +1058,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
                 locationTitle={selectedLocation.title || "Selected business"}
                 deleteEnabled={postDeleteEnabled}
                 republishEnabled={postRepublishEnabled}
-                disabled={pending !== null || schedulerBusy || performanceBusy || confirmDisconnect}
+                disabled={pending !== null || schedulerBusy || performanceBusy || checklistBusy || confirmDisconnect}
                 onBusyChange={onPostManagerBusyChange}
                 onConnectionChanged={onPostConnectionChanged}
               />
@@ -1122,6 +1135,17 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
                   <time dateTime={result.auditedAt} className="text-xs text-muted-foreground">{new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata" }).format(new Date(result.auditedAt))} IST</time>
                 </div>
                 <Score audit={result.audit} />
+                {result.actionPlan ? (
+                  <GmbActionChecklist
+                    key={accountName + ":" + locationName + ":" + result.auditedAt}
+                    locationName={result.locationName}
+                    plan={result.actionPlan}
+                    disabled={pending !== null || schedulerBusy || postManagerBusy || performanceBusy || confirmDisconnect}
+                    onReaudit={runAudit}
+                    onBusyChange={onChecklistBusyChange}
+                    onConnectionChanged={onPerformanceConnectionChanged}
+                  />
+                ) : <p className="rounded-lg border p-3 text-xs text-muted-foreground">Action plan tracking is temporarily unavailable. Audit recommendations are still available below.</p>}
                 <p className="text-xs text-muted-foreground">RankPulse scores only assessed checks. Coverage shows how much could be assessed; this is not a Google Maps ranking or guarantee.</p>
                 <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="font-semibold text-sm">{showAll ? "All 12 checks" : "Recommended improvements"}</h4><button type="button" className={secondaryClass} onClick={() => setShowAll(!showAll)}>{showAll ? "Show improvements" : "Show all checks"}</button></div>
                 {!showAll && result.audit.issues.length === 0 && <p className="flex items-start gap-2 rounded-lg bg-accent p-3 text-sm text-accent-foreground"><CheckCircle2 className="size-5 shrink-0" aria-hidden="true" />No fixes or review items were identified in the assessed data. Check coverage before drawing conclusions.</p>}
