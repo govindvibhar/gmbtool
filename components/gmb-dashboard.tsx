@@ -8,9 +8,17 @@ import type { GmbAuditCheck, GmbAuditResult, GmbCheckStatus, GmbSeverity } from 
 import type { GmbAccount, GmbLocationSummary, GmbPage } from "@/lib/gmb/client";
 import type { GmbFixDraft, GmbFixField } from "@/lib/gmb/fix-draft";
 import type { GmbReview, GmbReviewPage } from "@/lib/gmb/reviews";
+import type { GmbReplyLanguage, GmbReplyTone, GmbReviewReplyDraft } from "@/lib/gmb/review-reply";
 
 type ConnectionStatus = "connected" | "disconnected" | "reconnect_required" | "unavailable";
-type Action = "connect" | "disconnect" | "accounts" | "locations" | "audit" | "fix" | "reviews";
+type Action = "connect" | "disconnect" | "accounts" | "locations" | "audit" | "fix" | "reviews" | "review-draft";
+type ReviewEditor = {
+  reviewId: string;
+  tone: GmbReplyTone;
+  language: GmbReplyLanguage;
+  draft: GmbReviewReplyDraft | null;
+  copied: boolean | null;
+};
 type ReviewsResponse = GmbReviewPage & { fetchedAt: string };
 type ReplyFilter = "all" | "replied" | "unreplied";
 type RatingFilter = "all" | "1" | "2" | "3" | "4" | "5" | "unknown";
@@ -189,6 +197,31 @@ function parseFixDraft(data: unknown, field: GmbFixField): GmbFixDraft {
   throw new Error("Invalid GBP draft source.");
 }
 
+function isReplyTone(value: unknown): value is GmbReplyTone {
+  return value === "appreciative" || value === "balanced" || value === "concerned";
+}
+
+function isReplyLanguage(value: unknown): value is GmbReplyLanguage {
+  return value === "en" || value === "hi";
+}
+
+function parseReviewDraft(data: unknown, tone: GmbReplyTone, language: GmbReplyLanguage): GmbReviewReplyDraft {
+  const value = object(data);
+  if (!value || value.status !== "completed" || value.tone !== tone || value.language !== language ||
+      value.requiresReview !== true || typeof value.draft !== "string" || !value.draft.trim() ||
+      value.draft.length > 600 || /[<>\x00-\x1f\x7f]|(?:https?:\/\/|www\.|mailto:|javascript:|data:)/i.test(value.draft)) {
+    throw new Error("Invalid GBP review reply draft.");
+  }
+  const draft = { tone, language, draft: value.draft, requiresReview: true as const };
+  if (value.source === "gemini" && value.model === "gemini-3.1-flash-lite") {
+    return { ...draft, source: "gemini", model: value.model };
+  }
+  if (value.source === "template" && typeof value.reason === "string" && draftReasons.has(value.reason)) {
+    return { ...draft, source: "template", reason: value.reason as Extract<GmbReviewReplyDraft, { source: "template" }>["reason"] };
+  }
+  throw new Error("Invalid GBP review draft source.");
+}
+
 function dateText(value: unknown): string {
   if (typeof value !== "string" || value.length > 40 || !Number.isFinite(Date.parse(value))) {
     throw new Error("Invalid GBP review date.");
@@ -330,9 +363,12 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
   const [ratingFilter, setRatingFilter] = useState<RatingFilter>("all");
   const reviewRatingId = useId();
   const reviewReplyId = useId();
+  const reviewEditorId = useId();
+  const [reviewEditor, setReviewEditor] = useState<ReviewEditor | null>(null);
 
   function clearReviews() {
     setReviews(null);
+    setReviewEditor(null);
     setReviewsPage(1);
     setReplyFilter("all");
     setRatingFilter("all");
@@ -481,9 +517,100 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
       const page = parseReviews(await post("/api/gmb/reviews", {
         accountName, locationName, ...(next ? { pageToken: reviews?.nextPageToken } : {}),
       }, signal), accountName, locationName);
+      setReviewEditor(null);
       setReviews(page);
       setReviewsPage(next ? reviewsPage + 1 : 1);
     });
+  }
+
+  function openReviewDraft(reviewId: string) {
+    if (status !== "connected" || inFlight.current || reviewEditor ||
+        !reviews?.items.some((review) => review.reviewId === reviewId && !review.reply)) return;
+    setReviewEditor({ reviewId, tone: "balanced", language: "en", draft: null, copied: null });
+  }
+
+  function generateReviewDraft() {
+    const editor = reviewEditor;
+    if (status !== "connected" || inFlight.current || !editor || editor.draft ||
+        !reviews?.items.some((review) => review.reviewId === editor.reviewId && !review.reply)) return;
+    const { reviewId, tone, language } = editor;
+    void execute("review-draft", async (signal) => {
+      const draft = parseReviewDraft(await post("/api/gmb/reviews/draft", { tone, language }, signal), tone, language);
+      setReviewEditor((current) => current?.reviewId === reviewId && current.tone === tone && current.language === language
+        ? { ...current, draft, copied: null } : current);
+    });
+  }
+
+  async function copyReviewDraft() {
+    const editor = reviewEditor;
+    if (status !== "connected" || inFlight.current || !editor?.draft?.draft.trim()) return;
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(editor.draft.draft);
+      copied = true;
+    } catch {
+      copied = false;
+    }
+    setReviewEditor((current) => current === editor ? { ...current, copied } : current);
+  }
+
+  function renderReviewDraft(review: GmbReview) {
+    if (review.reply) return null;
+    const editor = reviewEditor?.reviewId === review.reviewId ? reviewEditor : null;
+    if (!editor) return (
+      <button type="button" className={secondaryClass} disabled={busy || reviewEditor !== null} onClick={() => openReviewDraft(review.reviewId)}>
+        <Sparkles className="size-4 text-primary" aria-hidden="true" /> AI reply
+      </button>
+    );
+    const loading = pending === "review-draft";
+    return (
+      <section aria-label="Review reply editor" className="min-w-0 space-y-3 rounded-lg border bg-background p-3 sm:p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="flex items-center gap-2 text-sm font-semibold"><Sparkles className="size-4 text-primary" aria-hidden="true" /> Reply assistant</h4>
+          <button type="button" className={secondaryClass} disabled={busy} onClick={() => setReviewEditor(null)}>Close draft</button>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="space-y-1">
+            <label htmlFor={reviewEditorId + "-tone"} className="block text-sm font-medium">Tone</label>
+            <select id={reviewEditorId + "-tone"} className={`${selectClass} appearance-auto pr-3`} disabled={busy} value={editor.tone}
+              onChange={(event) => { const tone = event.target.value; if (isReplyTone(tone)) setReviewEditor({ ...editor, tone, draft: null, copied: null }); }}>
+              <option value="appreciative">Appreciative</option>
+              <option value="balanced">Balanced</option>
+              <option value="concerned">Concerned / complaint</option>
+            </select>
+          </div>
+          <div className="space-y-1">
+            <label htmlFor={reviewEditorId + "-language"} className="block text-sm font-medium">Language</label>
+            <select id={reviewEditorId + "-language"} className={`${selectClass} appearance-auto pr-3`} disabled={busy} value={editor.language}
+              onChange={(event) => { const language = event.target.value; if (isReplyLanguage(language)) setReviewEditor({ ...editor, language, draft: null, copied: null }); }}>
+              <option value="en">English</option><option value="hi">हिंदी</option>
+            </select>
+          </div>
+        </div>
+        <p className="text-xs text-muted-foreground">Choose a tone that fits the feedback. Only your selected tone and language are sent to the draft service, not the review.</p>
+        {!editor.draft ? (
+          <button type="button" className={buttonClass} disabled={busy} onClick={generateReviewDraft}>
+            {loading ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <Sparkles className="size-4" aria-hidden="true" />}
+            {loading ? "Generating reply…" : "Generate reply"}
+          </button>
+        ) : (
+          <div className="space-y-3">
+            <p role="status" className="text-xs font-medium text-muted-foreground">{editor.draft.source === "gemini" ? "AI-generated draft" : "Standard reply template · AI unavailable"}</p>
+            <label htmlFor={reviewEditorId + "-text"} className="block text-sm font-medium">Edit reply</label>
+            <textarea id={reviewEditorId + "-text"} value={editor.draft.draft} maxLength={600} rows={5} disabled={busy}
+              className="w-full resize-y rounded-lg border bg-card p-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2"
+              onChange={(event) => { if (editor.draft) setReviewEditor({ ...editor, draft: { ...editor.draft, draft: event.target.value }, copied: null }); }} />
+            <p className="text-right text-xs tabular-nums text-muted-foreground">{editor.draft.draft.length}/600</p>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className={secondaryClass} disabled={busy || !editor.draft.draft.trim()} onClick={() => void copyReviewDraft()}><Copy className="size-4" aria-hidden="true" /> Copy reply</button>
+              <button type="button" className={secondaryClass} disabled={busy} onClick={() => setReviewEditor({ ...editor, draft: null, copied: null })}>New draft</button>
+            </div>
+            {editor.copied !== null && <p role="status" className="text-xs text-muted-foreground">{editor.copied ? "Reply copied." : "Clipboard unavailable. Select and copy the text manually."}</p>}
+            <p className="text-xs text-muted-foreground">Review the text and verify any facts before posting it on Google. Nothing has been published. Drafts are cleared when you close this editor or change the review list.</p>
+          </div>
+        )}
+      </section>
+    );
   }
 
   function generateFix(field: GmbFixField) {
@@ -656,8 +783,8 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
                       <span>Fetched <time dateTime={reviews.fetchedAt}>{formatReviewDate(reviews.fetchedAt)}</time></span>
                     </div>
                     <div className="grid gap-3 sm:grid-cols-2">
-                      <div className="space-y-1"><label htmlFor={reviewRatingId} className="block text-sm font-medium">Rating</label><select id={reviewRatingId} value={ratingFilter} disabled={busy} className={`${selectClass} appearance-auto pr-3`} onChange={(event) => { const value = event.target.value; if (["all", "1", "2", "3", "4", "5", "unknown"].includes(value)) setRatingFilter(value as RatingFilter); }}><option value="all">All ratings</option>{[5, 4, 3, 2, 1].map((rating) => <option key={rating} value={String(rating)}>{rating} star{rating === 1 ? "" : "s"}</option>)}<option value="unknown">Rating unavailable</option></select></div>
-                      <div className="space-y-1"><label htmlFor={reviewReplyId} className="block text-sm font-medium">Reply status</label><select id={reviewReplyId} value={replyFilter} disabled={busy} className={`${selectClass} appearance-auto pr-3`} onChange={(event) => { const value = event.target.value; if (value === "all" || value === "replied" || value === "unreplied") setReplyFilter(value); }}><option value="all">All reviews</option><option value="unreplied">Needs reply</option><option value="replied">Replied</option></select></div>
+                      <div className="space-y-1"><label htmlFor={reviewRatingId} className="block text-sm font-medium">Rating</label><select id={reviewRatingId} value={ratingFilter} disabled={busy} className={`${selectClass} appearance-auto pr-3`} onChange={(event) => { const value = event.target.value; if (["all", "1", "2", "3", "4", "5", "unknown"].includes(value)) { setRatingFilter(value as RatingFilter); setReviewEditor(null); } }}><option value="all">All ratings</option>{[5, 4, 3, 2, 1].map((rating) => <option key={rating} value={String(rating)}>{rating} star{rating === 1 ? "" : "s"}</option>)}<option value="unknown">Rating unavailable</option></select></div>
+                      <div className="space-y-1"><label htmlFor={reviewReplyId} className="block text-sm font-medium">Reply status</label><select id={reviewReplyId} value={replyFilter} disabled={busy} className={`${selectClass} appearance-auto pr-3`} onChange={(event) => { const value = event.target.value; if (value === "all" || value === "replied" || value === "unreplied") { setReplyFilter(value); setReviewEditor(null); } }}><option value="all">All reviews</option><option value="unreplied">Needs reply</option><option value="replied">Replied</option></select></div>
                     </div>
                     <p className="text-xs text-muted-foreground">Filters apply to this loaded page, not all reviews.</p>
                     {filteredReviews.length === 0 ? <p role="status" className="rounded-lg bg-muted p-3 text-sm">{reviews.items.length === 0 ? "No reviews were returned on this page." : "No reviews match these filters."}</p> : (
@@ -671,6 +798,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
                             <time className="block text-xs text-muted-foreground" dateTime={review.updatedAt}>{formatReviewDate(review.updatedAt)}</time>
                             <p className="whitespace-pre-wrap break-words text-sm">{review.comment ?? "Rating only; no written review."}</p>
                             {review.reply && <div className="space-y-1 rounded-lg border bg-background p-3"><p className="text-xs font-semibold text-muted-foreground">Business reply</p><p className="whitespace-pre-wrap break-words text-sm">{review.reply.comment}</p><time dateTime={review.reply.updatedAt} className="block text-xs text-muted-foreground">{formatReviewDate(review.reply.updatedAt)}</time></div>}
+                            {renderReviewDraft(review)}
                           </li>
                         ))}
                       </ul>
