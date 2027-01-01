@@ -1,15 +1,19 @@
 "use client";
 
 import * as Sentry from "@sentry/nextjs";
-import { CheckCircle2, ChevronDown, Copy, ExternalLink, LoaderCircle, MapPin, Search, ShieldCheck, Sparkles, Unplug } from "lucide-react";
+import { CheckCircle2, ChevronDown, Copy, ExternalLink, LoaderCircle, MapPin, MessageSquare, Search, ShieldCheck, Sparkles, Star, Unplug } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useId, useRef, useState } from "react";
 import type { GmbAuditCheck, GmbAuditResult, GmbCheckStatus, GmbSeverity } from "@/lib/gmb/audit";
 import type { GmbAccount, GmbLocationSummary, GmbPage } from "@/lib/gmb/client";
 import type { GmbFixDraft, GmbFixField } from "@/lib/gmb/fix-draft";
+import type { GmbReview, GmbReviewPage } from "@/lib/gmb/reviews";
 
 type ConnectionStatus = "connected" | "disconnected" | "reconnect_required" | "unavailable";
-type Action = "connect" | "disconnect" | "accounts" | "locations" | "audit" | "fix";
+type Action = "connect" | "disconnect" | "accounts" | "locations" | "audit" | "fix" | "reviews";
+type ReviewsResponse = GmbReviewPage & { fetchedAt: string };
+type ReplyFilter = "all" | "replied" | "unreplied";
+type RatingFilter = "all" | "1" | "2" | "3" | "4" | "5" | "unknown";
 type AuditResponse = { locationName: string; audit: GmbAuditResult; auditedAt: string };
 type PageKind = "accounts" | "locations";
 
@@ -185,6 +189,65 @@ function parseFixDraft(data: unknown, field: GmbFixField): GmbFixDraft {
   throw new Error("Invalid GBP draft source.");
 }
 
+function dateText(value: unknown): string {
+  if (typeof value !== "string" || value.length > 40 || !Number.isFinite(Date.parse(value))) {
+    throw new Error("Invalid GBP review date.");
+  }
+  return value;
+}
+
+function parseReviews(data: unknown, accountName: string, locationName: string): ReviewsResponse {
+  const value = object(data);
+  if (!value || value.kind !== "reviews" || value.accountName !== accountName || value.locationName !== locationName ||
+      !Array.isArray(value.items) || value.items.length > 20 ||
+      typeof value.totalReviewCount !== "number" || !Number.isSafeInteger(value.totalReviewCount) ||
+      value.totalReviewCount < value.items.length ||
+      (value.averageRating !== null && (typeof value.averageRating !== "number" || !Number.isFinite(value.averageRating) ||
+        value.averageRating < 1 || value.averageRating > 5 || value.totalReviewCount === 0)) ||
+      (value.nextPageToken !== null && (typeof value.nextPageToken !== "string" ||
+        value.nextPageToken.length > 4096 || !/^[\x21-\x7e]+$/.test(value.nextPageToken)))) {
+    throw new Error("Invalid GBP reviews response.");
+  }
+  const items: GmbReview[] = value.items.map((item) => {
+    const review = object(item);
+    if (!review || typeof review.reviewId !== "string" || !/^[A-Za-z0-9_-]{1,512}={0,2}$/.test(review.reviewId) ||
+        (review.rating !== null && (typeof review.rating !== "number" || !Number.isInteger(review.rating) ||
+          review.rating < 1 || review.rating > 5))) {
+      throw new Error("Invalid GBP review.");
+    }
+    let reply: GmbReview["reply"] = null;
+    if (review.reply !== null) {
+      const raw = object(review.reply);
+      if (!raw || typeof raw.comment !== "string" || !raw.comment.trim() || raw.comment.length > 4096) {
+        throw new Error("Invalid GBP reply.");
+      }
+      reply = { comment: raw.comment, updatedAt: dateText(raw.updatedAt) };
+    }
+    return {
+      reviewId: review.reviewId,
+      rating: review.rating as GmbReview["rating"],
+      comment: nullableText(review.comment, 16384),
+      createdAt: dateText(review.createdAt),
+      updatedAt: dateText(review.updatedAt),
+      reply,
+    };
+  });
+  if (new Set(items.map((item) => item.reviewId)).size !== items.length) throw new Error("Duplicate GBP reviews.");
+  return {
+    items,
+    averageRating: value.averageRating,
+    totalReviewCount: value.totalReviewCount,
+    nextPageToken: value.nextPageToken,
+    fetchedAt: dateText(value.fetchedAt),
+  };
+}
+
+function formatReviewDate(value: string): string {
+  return new Intl.DateTimeFormat("en-IN", {
+    dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata",
+  }).format(new Date(value)) + " IST";
+}
+
 function mergeItems<T extends { name: string }>(previous: T[], next: T[]): T[] {
   return [...new Map([...previous, ...next].map((item) => [item.name, item])).values()].slice(0, 1000);
 }
@@ -261,6 +324,19 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
   const [drafts, setDrafts] = useState<Partial<Record<GmbFixField, GmbFixDraft>>>({});
   const [draftField, setDraftField] = useState<GmbFixField | null>(null);
   const [copyStatus, setCopyStatus] = useState<{ field: GmbFixField; success: boolean } | null>(null);
+  const [reviews, setReviews] = useState<ReviewsResponse | null>(null);
+  const [reviewsPage, setReviewsPage] = useState(1);
+  const [replyFilter, setReplyFilter] = useState<ReplyFilter>("all");
+  const [ratingFilter, setRatingFilter] = useState<RatingFilter>("all");
+  const reviewRatingId = useId();
+  const reviewReplyId = useId();
+
+  function clearReviews() {
+    setReviews(null);
+    setReviewsPage(1);
+    setReplyFilter("all");
+    setRatingFilter("all");
+  }
 
   function clearDrafts() {
     setDrafts({});
@@ -276,6 +352,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
     setResult(null);
     setShowAll(false);
     clearDrafts();
+    clearReviews();
   }
 
   function clearSelections() {
@@ -381,6 +458,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
         setResult(null);
         setShowAll(false);
         clearDrafts();
+        clearReviews();
       }
     });
   }
@@ -392,6 +470,19 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
     clearDrafts();
     void execute("audit", async (signal) => {
       setResult(parseAudit(await post("/api/gmb/audit", { locationName }, signal), locationName));
+    });
+  }
+
+  function loadReviews(next = false) {
+    if (status !== "connected" || inFlight.current || !ACCOUNT.test(accountName) ||
+        !LOCATION.test(locationName) || !locations.some((location) => location.name === locationName) ||
+        (next && !reviews?.nextPageToken)) return;
+    void execute("reviews", async (signal) => {
+      const page = parseReviews(await post("/api/gmb/reviews", {
+        accountName, locationName, ...(next ? { pageToken: reviews?.nextPageToken } : {}),
+      }, signal), accountName, locationName);
+      setReviews(page);
+      setReviewsPage(next ? reviewsPage + 1 : 1);
     });
   }
 
@@ -461,6 +552,10 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
       ? callbackMessages[callbackStatus] : null;
   const canDisconnect = enabled && (status === "connected" || status === "reconnect_required");
   const selectedLocation = locations.find((location) => location.name === locationName);
+  const filteredReviews = (reviews?.items ?? []).filter((review) =>
+    (replyFilter === "all" || (replyFilter === "replied") === Boolean(review.reply)) &&
+    (ratingFilter === "all" || (ratingFilter === "unknown" ? review.rating === null : String(review.rating) === ratingFilter)));
+
 
   return (
     <section aria-labelledby="gmb-dashboard-title" aria-busy={busy} className="min-w-0 rounded-xl border bg-card p-5 sm:p-6">
@@ -529,13 +624,64 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
             {locations.length > 0 && (
               <div className="space-y-3">
                 <label className="block text-sm font-medium" htmlFor={locationId}>Business location</label>
-                <div className="relative"><select id={locationId} value={locationName} disabled={busy} className={selectClass} onChange={(event) => { setLocationName(event.target.value); setResult(null); setShowAll(false); clearDrafts(); setError(null); }}>
+                <div className="relative"><select id={locationId} value={locationName} disabled={busy} className={selectClass} onChange={(event) => { setLocationName(event.target.value); setResult(null); setShowAll(false); clearDrafts(); clearReviews(); setError(null); }}>
                   <option value="">Choose a location</option>
                   {locations.map((location) => <option key={location.name} value={location.name}>{location.title || location.name}</option>)}
                 </select><ChevronDown className="pointer-events-none absolute right-3 top-3.5 size-4 text-muted-foreground" aria-hidden="true" /></div>
                 {locationCursor && locations.length < 1000 && <button type="button" disabled={busy} className={secondaryClass} onClick={() => loadLocations(true)}>More locations</button>}
                 <button type="button" disabled={busy || !locationName} onClick={runAudit} className={`w-full sm:w-auto ${buttonClass}`}>{pending === "audit" ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <Search className="size-4" aria-hidden="true" />} {pending === "audit" ? "Auditing profile…" : "Run 12-point audit"}</button>
               </div>
+            )}
+            {selectedLocation && (
+              <section className="space-y-4 border-t pt-5" aria-label="Google reviews">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <h3 className="flex items-center gap-2 text-base font-semibold"><MessageSquare className="size-5 text-primary" aria-hidden="true" /> Reviews</h3>
+                    <p className="mt-1 text-sm text-muted-foreground">Latest reviews for {selectedLocation.title || "this business"}.</p>
+                  </div>
+                  <button type="button" className={secondaryClass} disabled={busy} onClick={() => loadReviews()}>
+                    {pending === "reviews" && <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />}
+                    {reviews ? "Refresh latest reviews" : "Load reviews"}
+                  </button>
+                </div>
+                {!reviews && <p className="text-xs text-muted-foreground">Load reviews from Google for this verified location. Reviews are not saved to RankPulse.</p>}
+                {reviews && (
+                  <div className="space-y-4">
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <article className="rounded-xl border bg-background p-4"><p className="text-sm text-muted-foreground">Google rating</p><p className="mt-2 flex items-center gap-2 text-3xl font-semibold tabular-nums"><Star className="size-6 fill-amber-400 text-amber-500" aria-hidden="true" />{reviews.averageRating === null ? "—" : reviews.averageRating.toFixed(1)}{reviews.averageRating !== null && <span className="text-sm font-normal text-muted-foreground">/ 5</span>}</p></article>
+                      <article className="rounded-xl border bg-background p-4"><p className="text-sm text-muted-foreground">Total reviews</p><p className="mt-2 text-3xl font-semibold tabular-nums">{reviews.totalReviewCount.toLocaleString("en-IN")}</p></article>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                      <span>Page {reviewsPage} · {reviews.items.length} reviews loaded</span>
+                      <span>Fetched <time dateTime={reviews.fetchedAt}>{formatReviewDate(reviews.fetchedAt)}</time></span>
+                    </div>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="space-y-1"><label htmlFor={reviewRatingId} className="block text-sm font-medium">Rating</label><select id={reviewRatingId} value={ratingFilter} disabled={busy} className={`${selectClass} appearance-auto pr-3`} onChange={(event) => { const value = event.target.value; if (["all", "1", "2", "3", "4", "5", "unknown"].includes(value)) setRatingFilter(value as RatingFilter); }}><option value="all">All ratings</option>{[5, 4, 3, 2, 1].map((rating) => <option key={rating} value={String(rating)}>{rating} star{rating === 1 ? "" : "s"}</option>)}<option value="unknown">Rating unavailable</option></select></div>
+                      <div className="space-y-1"><label htmlFor={reviewReplyId} className="block text-sm font-medium">Reply status</label><select id={reviewReplyId} value={replyFilter} disabled={busy} className={`${selectClass} appearance-auto pr-3`} onChange={(event) => { const value = event.target.value; if (value === "all" || value === "replied" || value === "unreplied") setReplyFilter(value); }}><option value="all">All reviews</option><option value="unreplied">Needs reply</option><option value="replied">Replied</option></select></div>
+                    </div>
+                    <p className="text-xs text-muted-foreground">Filters apply to this loaded page, not all reviews.</p>
+                    {filteredReviews.length === 0 ? <p role="status" className="rounded-lg bg-muted p-3 text-sm">{reviews.items.length === 0 ? "No reviews were returned on this page." : "No reviews match these filters."}</p> : (
+                      <ul className="divide-y rounded-xl border px-4">
+                        {filteredReviews.map((review) => (
+                          <li key={review.reviewId} className="space-y-3 py-4">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="inline-flex items-center gap-1 text-sm font-semibold"><Star className="size-4 fill-amber-400 text-amber-500" aria-hidden="true" />{review.rating === null ? "Rating unavailable" : `${review.rating} / 5`}</span>
+                              <span className={`rounded-full px-2.5 py-1 text-xs font-medium ${review.reply ? "bg-accent text-accent-foreground" : "bg-amber-50 text-amber-800"}`}>{review.reply ? "Replied" : "Needs reply"}</span>
+                            </div>
+                            <time className="block text-xs text-muted-foreground" dateTime={review.updatedAt}>{formatReviewDate(review.updatedAt)}</time>
+                            <p className="whitespace-pre-wrap break-words text-sm">{review.comment ?? "Rating only; no written review."}</p>
+                            {review.reply && <div className="space-y-1 rounded-lg border bg-background p-3"><p className="text-xs font-semibold text-muted-foreground">Business reply</p><p className="whitespace-pre-wrap break-words text-sm">{review.reply.comment}</p><time dateTime={review.reply.updatedAt} className="block text-xs text-muted-foreground">{formatReviewDate(review.reply.updatedAt)}</time></div>}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    <div className="flex flex-wrap gap-2">
+                      {reviewsPage > 1 && <button type="button" className={secondaryClass} disabled={busy} onClick={() => loadReviews()}>Back to latest</button>}
+                      {reviews.nextPageToken && <button type="button" className={secondaryClass} disabled={busy} onClick={() => loadReviews(true)}>Next review page</button>}
+                    </div>
+                  </div>
+                )}
+              </section>
             )}
             {result && (
               <div className="space-y-4 border-t pt-5" aria-live="polite">
