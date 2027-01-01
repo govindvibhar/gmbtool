@@ -11,13 +11,14 @@ import type { GmbReview, GmbReviewPage } from "@/lib/gmb/reviews";
 import type { GmbReplyLanguage, GmbReplyTone, GmbReviewReplyDraft } from "@/lib/gmb/review-reply";
 
 type ConnectionStatus = "connected" | "disconnected" | "reconnect_required" | "unavailable";
-type Action = "connect" | "disconnect" | "accounts" | "locations" | "audit" | "fix" | "reviews" | "review-draft";
+type Action = "connect" | "disconnect" | "accounts" | "locations" | "audit" | "fix" | "reviews" | "review-draft" | "review-publish";
 type ReviewEditor = {
   reviewId: string;
   tone: GmbReplyTone;
   language: GmbReplyLanguage;
   draft: GmbReviewReplyDraft | null;
   copied: boolean | null;
+  approvedText: string | null;
 };
 type ReviewsResponse = GmbReviewPage & { fetchedAt: string };
 type ReplyFilter = "all" | "replied" | "unreplied";
@@ -29,6 +30,7 @@ interface GmbDashboardProps {
   enabled: boolean;
   connectionStatus: ConnectionStatus;
   callbackStatus?: string;
+  replyPublishEnabled?: boolean;
 }
 
 const buttonClass = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground transition hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
@@ -235,6 +237,23 @@ function parseReviewDraft(data: unknown, tone: GmbReplyTone, language: GmbReplyL
   throw new Error("Invalid GBP review draft source.");
 }
 
+function validPublishText(value: string): boolean {
+  return Boolean(value.trim()) && value === value.trim() && value.length <= 600 &&
+    new TextEncoder().encode(value).byteLength <= 4096 &&
+    !/[<>\x00-\x09\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]|(?:https?:\/\/|www\.|mailto:|javascript:|data:)/i.test(value);
+}
+
+function parsePublishedReply(data: unknown, accountName: string, locationName: string, reviewId: string, approvedText: string): NonNullable<GmbReview["reply"]> {
+  const value = object(data);
+  const reply = object(value?.reply);
+  if (!value || value.status !== "published" || value.accountName !== accountName ||
+      value.locationName !== locationName || value.reviewId !== reviewId ||
+      !reply || reply.comment !== approvedText) {
+    throw new Error("Google reply publishing could not be confirmed.");
+  }
+  return { comment: approvedText, updatedAt: dateText(reply.updatedAt) };
+}
+
 function dateText(value: unknown): string {
   if (typeof value !== "string" || value.length > 40 || !Number.isFinite(Date.parse(value))) {
     throw new Error("Invalid GBP review date.");
@@ -305,6 +324,7 @@ async function post(path: string, body: Record<string, unknown> | null, signal: 
     headers: {
       "Content-Type": "application/json",
       ...(path === "/api/gmb/oauth/disconnect" ? { "X-RankPulse-Action": "disconnect-gmb" } : {}),
+      ...(path === "/api/gmb/reviews/publish" ? { "X-RankPulse-Action": "publish-gmb-reply" } : {}),
     },
     ...(body === null ? {} : { body: JSON.stringify(body) }),
     cache: "no-store",
@@ -453,7 +473,7 @@ function Score({ audit }: { audit: GmbAuditResult }) {
   );
 }
 
-export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbDashboardProps) {
+export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyPublishEnabled = false }: GmbDashboardProps) {
   const router = useRouter();
   const accountId = useId();
   const locationId = useId();
@@ -486,11 +506,15 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
   const reviewEditorId = useId();
   const [reviewEditor, setReviewEditor] = useState<ReviewEditor | null>(null);
   const [reportReviewId, setReportReviewId] = useState<string | null>(null);
+  const [publishAttempted, setPublishAttempted] = useState<Set<string>>(() => new Set());
+  const [publishNotice, setPublishNotice] = useState<string | null>(null);
 
   function clearReviews() {
     setReviews(null);
     setReviewEditor(null);
     setReportReviewId(null);
+    setPublishAttempted(new Set());
+    setPublishNotice(null);
     setReviewsPage(1);
     setReplyFilter("all");
     setRatingFilter("all");
@@ -527,7 +551,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
     setPending(action);
     setError(null);
     const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 32000);
+    const timeout = window.setTimeout(() => controller.abort(), action === "review-publish" ? 65000 : 32000);
     try {
       await job(controller.signal);
     } catch (failure) {
@@ -550,10 +574,10 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
         }
         setError(failure.message);
       } else if (controller.signal.aborted) {
-        setError("The request timed out. Please try again.");
+        setError(action === "review-publish" ? "Publishing was not confirmed. Refresh reviews and check Google before trying again." : "The request timed out. Please try again.");
       } else {
         Sentry.captureException(new Error("GBP dashboard request failed."));
-        setError("Unable to complete the request. Please try again.");
+        setError(action === "review-publish" ? "Publishing was not confirmed. Refresh reviews and check Google before trying again." : "Unable to complete the request. Please try again.");
       }
     } finally {
       window.clearTimeout(timeout);
@@ -641,6 +665,8 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
       }, signal), accountName, locationName);
       setReviewEditor(null);
       setReportReviewId(null);
+      setPublishAttempted(new Set());
+      setPublishNotice(null);
       setReviews(page);
       setReviewsPage(next ? reviewsPage + 1 : 1);
     });
@@ -649,7 +675,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
   function openReviewDraft(reviewId: string) {
     if (status !== "connected" || inFlight.current || reviewEditor ||
         !reviews?.items.some((review) => review.reviewId === reviewId && !review.reply)) return;
-    setReviewEditor({ reviewId, tone: "balanced", language: "en", draft: null, copied: null });
+    setReviewEditor({ reviewId, tone: "balanced", language: "en", draft: null, copied: null, approvedText: null });
   }
 
   function generateReviewDraft() {
@@ -660,7 +686,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
     void execute("review-draft", async (signal) => {
       const draft = parseReviewDraft(await post("/api/gmb/reviews/draft", { tone, language }, signal), tone, language);
       setReviewEditor((current) => current?.reviewId === reviewId && current.tone === tone && current.language === language
-        ? { ...current, draft, copied: null } : current);
+        ? { ...current, draft, copied: null, approvedText: null } : current);
     });
   }
 
@@ -675,6 +701,31 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
       copied = false;
     }
     setReviewEditor((current) => current === editor ? { ...current, copied } : current);
+  }
+
+  function publishReviewReply(review: GmbReview) {
+    const editor = reviewEditor;
+    if (!enabled || !replyPublishEnabled || status !== "connected" || inFlight.current ||
+        !editor?.draft || editor.reviewId !== review.reviewId || review.reply ||
+        publishAttempted.has(review.reviewId) || !ACCOUNT.test(accountName) || !LOCATION.test(locationName) ||
+        !reviews?.items.some((item) => item.reviewId === review.reviewId && !item.reply && item.updatedAt === review.updatedAt)) return;
+    const approvedReply = editor.draft.draft;
+    if (editor.approvedText !== approvedReply || !validPublishText(approvedReply)) return;
+    setPublishAttempted((previous) => new Set([...previous, review.reviewId]));
+    setPublishNotice(null);
+    setReviewEditor({ ...editor, approvedText: null });
+    void execute("review-publish", async (signal) => {
+      const published = parsePublishedReply(await post("/api/gmb/reviews/publish", {
+        accountName, locationName, reviewId: review.reviewId, expectedUpdatedAt: review.updatedAt,
+        approvedReply, confirmed: true,
+      }, signal), accountName, locationName, review.reviewId, approvedReply);
+      setReviews((current) => current ? {
+        ...current,
+        items: current.items.map((item) => item.reviewId === review.reviewId ? { ...item, reply: published } : item),
+      } : current);
+      setReviewEditor(null);
+      setPublishNotice("Google confirmed your reply was published. Refresh reviews to see the latest provider data.");
+    });
   }
 
   function renderReviewDraft(review: GmbReview) {
@@ -696,7 +747,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
           <div className="space-y-1">
             <label htmlFor={reviewEditorId + "-tone"} className="block text-sm font-medium">Tone</label>
             <select id={reviewEditorId + "-tone"} className={`${selectClass} appearance-auto pr-3`} disabled={busy} value={editor.tone}
-              onChange={(event) => { const tone = event.target.value; if (isReplyTone(tone)) setReviewEditor({ ...editor, tone, draft: null, copied: null }); }}>
+              onChange={(event) => { const tone = event.target.value; if (isReplyTone(tone)) setReviewEditor({ ...editor, tone, draft: null, copied: null, approvedText: null }); }}>
               <option value="appreciative">Appreciative</option>
               <option value="balanced">Balanced</option>
               <option value="concerned">Concerned / complaint</option>
@@ -705,7 +756,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
           <div className="space-y-1">
             <label htmlFor={reviewEditorId + "-language"} className="block text-sm font-medium">Language</label>
             <select id={reviewEditorId + "-language"} className={`${selectClass} appearance-auto pr-3`} disabled={busy} value={editor.language}
-              onChange={(event) => { const language = event.target.value; if (isReplyLanguage(language)) setReviewEditor({ ...editor, language, draft: null, copied: null }); }}>
+              onChange={(event) => { const language = event.target.value; if (isReplyLanguage(language)) setReviewEditor({ ...editor, language, draft: null, copied: null, approvedText: null }); }}>
               <option value="en">English</option><option value="hi">हिंदी</option>
             </select>
           </div>
@@ -722,14 +773,38 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
             <label htmlFor={reviewEditorId + "-text"} className="block text-sm font-medium">Edit reply</label>
             <textarea id={reviewEditorId + "-text"} value={editor.draft.draft} maxLength={600} rows={5} disabled={busy}
               className="w-full resize-y rounded-lg border bg-card p-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2"
-              onChange={(event) => { if (editor.draft) setReviewEditor({ ...editor, draft: { ...editor.draft, draft: event.target.value }, copied: null }); }} />
+              onChange={(event) => { if (editor.draft) setReviewEditor({ ...editor, draft: { ...editor.draft, draft: event.target.value }, copied: null, approvedText: null }); }} />
             <p className="text-right text-xs tabular-nums text-muted-foreground">{editor.draft.draft.length}/600</p>
             <div className="flex flex-wrap gap-2">
               <button type="button" className={secondaryClass} disabled={busy || !editor.draft.draft.trim()} onClick={() => void copyReviewDraft()}><Copy className="size-4" aria-hidden="true" /> Copy reply</button>
-              <button type="button" className={secondaryClass} disabled={busy} onClick={() => setReviewEditor({ ...editor, draft: null, copied: null })}>New draft</button>
+              <button type="button" className={secondaryClass} disabled={busy} onClick={() => setReviewEditor({ ...editor, draft: null, copied: null, approvedText: null })}>New draft</button>
             </div>
             {editor.copied !== null && <p role="status" className="text-xs text-muted-foreground">{editor.copied ? "Reply copied." : "Clipboard unavailable. Select and copy the text manually."}</p>}
-            <p className="text-xs text-muted-foreground">Review the text and verify any facts before posting it on Google. Nothing has been published. Drafts are cleared when you close this editor or change the review list.</p>
+            {replyPublishEnabled && (
+              <div className="space-y-3 rounded-lg border bg-card p-3">
+                <p className="text-sm font-semibold">Publish on Google</p>
+                <p className="text-xs text-muted-foreground">This reply will be publicly visible on the selected business review. Check the wording, facts and Google content policies first. Do not include private customer details.</p>
+                {publishAttempted.has(review.reviewId) ? (
+                  <p role="status" className="text-sm text-muted-foreground">{pending === "review-publish" ? "Waiting for Google to confirm…" : "A publish attempt was made. Refresh reviews and verify the reply on Google before attempting again."}</p>
+                ) : (
+                  <>
+                    <label className="flex items-start gap-2 text-sm">
+                      <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-primary" disabled={busy || !validPublishText(editor.draft.draft)}
+                        checked={editor.approvedText === editor.draft.draft}
+                        onChange={(event) => setReviewEditor({ ...editor, approvedText: event.target.checked ? editor.draft?.draft ?? null : null })} />
+                      <span>I am authorized by this business to publish this exact reply to this review, and have verified the wording.</span>
+                    </label>
+                    {Boolean(editor.draft.draft.trim()) && !validPublishText(editor.draft.draft) && <p className="text-xs text-destructive">Use plain text up to 600 characters, without links, HTML, or leading and trailing whitespace.</p>}
+                    <button type="button" className={buttonClass}
+                      disabled={busy || editor.approvedText !== editor.draft.draft || !validPublishText(editor.draft.draft)}
+                      onClick={() => publishReviewReply(review)}>
+                      <CheckCircle2 className="size-4" aria-hidden="true" /> Approve &amp; Publish
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+            <p className="text-xs text-muted-foreground">{replyPublishEnabled ? "Drafts are cleared when you close this editor or change the review list." : "Live publishing is not enabled. Review the text and verify facts before posting manually. Drafts are cleared when you close this editor or change the review list."}</p>
           </div>
         )}
       </section>
@@ -897,6 +972,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus }: GmbD
                 {!reviews && <p className="text-xs text-muted-foreground">Load reviews from Google for this verified location. Reviews are not saved to RankPulse.</p>}
                 {reviews && (
                   <div className="space-y-4">
+                    {publishNotice && <p role="status" className="rounded-lg border bg-background p-3 text-sm">{publishNotice}</p>}
                     <div className="grid gap-3 sm:grid-cols-2">
                       <article className="rounded-xl border bg-background p-4"><p className="text-sm text-muted-foreground">Google rating</p><p className="mt-2 flex items-center gap-2 text-3xl font-semibold tabular-nums"><Star className="size-6 fill-amber-400 text-amber-500" aria-hidden="true" />{reviews.averageRating === null ? "—" : reviews.averageRating.toFixed(1)}{reviews.averageRating !== null && <span className="text-sm font-normal text-muted-foreground">/ 5</span>}</p></article>
                       <article className="rounded-xl border bg-background p-4"><p className="text-sm text-muted-foreground">Total reviews</p><p className="mt-2 text-3xl font-semibold tabular-nums">{reviews.totalReviewCount.toLocaleString("en-IN")}</p></article>
