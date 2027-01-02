@@ -88,8 +88,8 @@ export function createGmbRankInterpreter(normalize: GmbRankPayloadNormalizer): G
         invalidResponse();
       }
 
-      const normalized = normalize(response.payload);
-      return interpretNormalizedGmbRanking(normalized, targetPlaceId, searchDepth);
+      const normalized = parseNormalizedGmbRankResults(normalize(response.payload));
+      return { ...interpretNormalizedGmbRanking(normalized, targetPlaceId, searchDepth), normalizedResults: normalized };
     } catch (error) {
       if (error instanceof GmbRankProviderError) throw error;
 
