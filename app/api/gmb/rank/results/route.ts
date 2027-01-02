@@ -1,6 +1,7 @@
 import * as Sentry from "@sentry/nextjs";
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
+import { buildGmbWeeklyRankHistory, type GmbRankHistoryConfig, type GmbRankHistoryScan } from "@/lib/gmb/local-rank-history";
 import {
   summarizeGmbRankGrid,
   type GmbRankGridPoint,
@@ -14,14 +15,17 @@ export const maxDuration = 15;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LOCATION = /^locations\/[0-9]{1,100}$/;
-const SCAN_FIELDS = "id,keyword_id,keyword,center_lat,center_lng,grid_size,spacing_m,country_code,language_code,provider,search_depth,status,requested_at,finished_at";
+const SCAN_FIELDS = "id,keyword_id,keyword,target_place_id,center_lat,center_lng,grid_size,spacing_m,country_code,language_code,provider,search_depth,status,requested_at,finished_at";
 const LIST_LIMIT = 20;
+const HISTORY_WEEKS = 12;
+const WEEK_MS = 604800000;
 
 type ScanStatus = "queued" | "running" | "completed" | "partial" | "failed";
 type ScanRow = {
   id: string;
   keyword_id: string;
   keyword: string;
+  target_place_id: string;
   center_lat: number;
   center_lng: number;
   grid_size: GmbRankGridSize;
@@ -123,11 +127,13 @@ async function handle(request: Request) {
     const locationName = params.get("locationName");
     const keywordId = params.get("keywordId");
     const scanId = params.get("scanId");
-    if (keys.length !== (scanId === null ? 2 : 3) ||
+    const history = params.get("history");
+    if (keys.length !== 2 + Number(scanId !== null) + Number(history !== null) ||
         new Set(keys).size !== keys.length ||
-        keys.some((key) => !["locationName", "keywordId", "scanId"].includes(key)) ||
+        keys.some((key) => !["locationName", "keywordId", "scanId", "history"].includes(key)) ||
         !locationName || !LOCATION.test(locationName) || !keywordId || !UUID.test(keywordId) ||
-        (scanId !== null && !UUID.test(scanId))) {
+        (scanId !== null && !UUID.test(scanId)) ||
+        (history !== null && (history !== "1" || scanId === null))) {
       return reply({ error: "Choose a valid location, keyword and scan." }, 400);
     }
     const supabase = await createClient();
@@ -159,6 +165,59 @@ async function handle(request: Request) {
     if (scanError) throw new Error("Scan lookup failed.");
     if (!scanRow) return reply({ error: "Ranking scan not found." }, 404);
     const scan = serializeScan(scanRow);
+    if (history === "1") {
+      if (!/^[A-Za-z0-9_-]{1,255}$/.test(scanRow.target_place_id)) throw new Error("Invalid stored place.");
+      const config: GmbRankHistoryConfig = {
+        ...scan, targetPlaceId: scanRow.target_place_id,
+      };
+      const now = new Date();
+      const monday = new Date(now);
+      monday.setUTCHours(0, 0, 0, 0);
+      monday.setUTCDate(monday.getUTCDate() - (monday.getUTCDay() + 6) % 7);
+      const first = monday.getTime() - (HISTORY_WEEKS - 1) * WEEK_MS;
+      const { data: candidates, error: historyError } = await supabase.from("gmb_rank_scans").select(SCAN_FIELDS)
+        .eq("keyword_id", keyword.id).eq("keyword", config.keyword)
+        .eq("target_place_id", config.targetPlaceId).eq("provider", config.provider)
+        .eq("center_lat", config.centerLat).eq("center_lng", config.centerLng)
+        .eq("grid_size", config.gridSize).eq("spacing_m", config.spacingM)
+        .eq("country_code", config.countryCode).eq("language_code", config.languageCode)
+        .eq("search_depth", config.searchDepth).eq("status", "completed")
+        .gte("finished_at", new Date(first).toISOString()).lte("finished_at", now.toISOString())
+        .order("finished_at", { ascending: false }).order("id", { ascending: true })
+        .limit(251).returns<ScanRow[]>();
+      if (historyError || !candidates || candidates.length > 250) throw new Error("Weekly ranking lookup failed.");
+      const latest = new Map<number, ScanRow>();
+      for (const row of candidates) {
+        if (!row.finished_at) continue;
+        const week = Math.floor((Date.parse(row.finished_at) - first) / WEEK_MS);
+        if (!Number.isInteger(week) || week < 0 || week >= HISTORY_WEEKS) continue;
+        if (!latest.has(week)) latest.set(week, row);
+      }
+      const rows = [...latest.values()];
+      const grouped = new Map<string, (GmbRankGridPoint & GmbRankObservation)[]>();
+      if (rows.length) {
+        const max = HISTORY_WEEKS * config.gridSize ** 2;
+        const { data, error } = await supabase.from("gmb_rank_points")
+          .select("scan_id,grid_row,grid_col,latitude,longitude,status,rank")
+          .in("scan_id", rows.map((row) => row.id))
+          .order("scan_id").order("grid_row").order("grid_col")
+          .limit(max + 1).returns<(PointRow & { scan_id: string })[]>();
+        if (error || !data || data.length > max) throw new Error("Weekly ranking points lookup failed.");
+        for (const row of data) {
+          const points = grouped.get(row.scan_id) ?? [];
+          points.push(serializePoint(row));
+          grouped.set(row.scan_id, points);
+        }
+      }
+      const historyScans: GmbRankHistoryScan[] = rows.map((row) => ({
+        ...serializeScan(row), targetPlaceId: row.target_place_id, points: grouped.get(row.id) ?? [],
+      }));
+      return reply({
+        scanId: scan.id,
+        weeks: buildGmbWeeklyRankHistory(historyScans, config, now.toISOString(), HISTORY_WEEKS),
+      }, 200);
+    }
+
     const { data: pointRows, error: pointError } = await supabase.from("gmb_rank_points")
       .select("grid_row,grid_col,latitude,longitude,status,rank").eq("scan_id", scan.id)
       .order("grid_row").order("grid_col").limit(scan.gridSize ** 2 + 1).returns<PointRow[]>();
