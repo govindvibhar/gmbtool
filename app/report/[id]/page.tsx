@@ -1,3 +1,5 @@
+import { hasPaidApiAccess } from "@/lib/billing/entitlements";
+import { aiProviderConfigured } from "@/lib/ai/structured";
 import * as Sentry from "@sentry/nextjs";
 import { Activity, ArrowLeft, CheckCircle2, Download, FileSearch, ShieldCheck } from "lucide-react";
 import type { Metadata } from "next";
@@ -91,7 +93,9 @@ function reportData(value: unknown) {
     const page = record(item);
     return {
       url: text(page.finalUrl) || text(page.requestedUrl),
-      scanned: page.data !== null && typeof page.data === "object" && !Array.isArray(page.data),
+      scanned: page.data !== null && typeof page.data === "object" && !Array.isArray(page.data) && page.rendering !== "partial",
+      partial: page.rendering === "partial",
+      renderingNote: text(page.renderingNote, 500),
       status: typeof page.status === "number" ? page.status : null,
       error: text(page.error, 500),
     };
@@ -107,6 +111,7 @@ function reportData(value: unknown) {
     aeo: score(readiness.aeoScore),
     geo: score(readiness.geoScore),
     aiStatus: gemini.status === "completed" ? "completed" : gemini.status === "failed" ? "failed" : "skipped",
+    aiSource: gemini.source === "groq" ? "Groq" : "Gemini",
     pages,
     findings,
   };
@@ -126,7 +131,7 @@ async function loadAudit(id: string) {
 
     if (error) throw error;
     if (!data) return { status: "missing" } as const;
-    return { status: "ready", audit: data, report: reportData(data.data) } as const;
+    return { status: "ready", audit: data, report: reportData(data.data), paidApiAccess: await hasPaidApiAccess(supabase, user.id) } as const;
   } catch {
     Sentry.captureException(new Error("Audit report could not be loaded."));
     return { status: "error" } as const;
@@ -174,9 +179,7 @@ export default async function AuditReport({ params, searchParams }: {
   const result = await loadAudit(id);
   if (result.status === "unauthenticated") redirect("/login");
   if (result.status === "missing") notFound();
-  const aiFixEnabled = process.env.GEMINI_ENABLED === "true" &&
-    Boolean(process.env.GEMINI_API_KEY?.trim()) &&
-    (process.env.GEMINI_MODEL?.trim() || "gemini-3.1-flash-lite") === "gemini-3.1-flash-lite";
+  const aiFixEnabled = result.status === "ready" && result.paidApiAccess && aiProviderConfigured();
 
   return (
     <main className="min-h-screen">
@@ -219,7 +222,7 @@ export default async function AuditReport({ params, searchParams }: {
                 <ScoreCard label="AEO score" value={report.aeo} description="Answer clarity and structure signals" />
                 <ScoreCard label="GEO score" value={report.geo} description="Evidence and content credibility signals" />
               </section>
-              <p className="text-xs leading-relaxed text-muted-foreground">Scores are based on captured pages and diagnostic signals, not Google rankings or verified AI citations. Dynamic JavaScript content may be missing.</p>
+              <p className="text-xs leading-relaxed text-muted-foreground">Scores are based on captured pages and diagnostic signals, not Google rankings or verified AI citations. Pages with incomplete JavaScript rendering are excluded from scoring.</p>
               <section className="rounded-xl border bg-card p-4 sm:p-6">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <h2 className="text-lg font-semibold">Issues and recommended fixes</h2>
@@ -232,8 +235,8 @@ export default async function AuditReport({ params, searchParams }: {
                     </Link>
                   ))}
                 </nav>
-                <p className="mt-3 text-xs text-muted-foreground">{report.aiStatus === "completed" ? "Includes optional Gemini suggestions. Review AI advice before applying." : report.aiStatus === "failed" ? "AI suggestions are unavailable; standard checks are shown." : "Standard checks shown. AI suggestions were not generated."}</p>
-                {filtered.length > 0 && !aiFixEnabled && <p className="mt-2 text-xs text-muted-foreground">AI fix generation is not configured yet. You can copy the standard recommendations below.</p>}
+                <p className="mt-3 text-xs text-muted-foreground">{report.aiStatus === "completed" ? `Includes optional ${report.aiSource} suggestions. Review AI advice before applying.` : report.aiStatus === "failed" ? "AI suggestions are unavailable; standard checks are shown." : "Standard checks shown. AI suggestions were not generated."}</p>
+                {filtered.length > 0 && !aiFixEnabled && <p className="mt-2 text-xs text-muted-foreground">An active subscription and configured AI provider are needed for AI drafts. Standard fix templates and recommendations remain available.</p>}
                 {filtered.length === 0 ? (
                   <div className="mt-5 flex items-start gap-2 rounded-lg bg-muted p-4 text-sm"><CheckCircle2 className="size-5 shrink-0 text-primary" aria-hidden="true" />{report.hasAnalysis ? "No findings for this filter." : "No saved findings for this audit."}</div>
                 ) : (
@@ -255,7 +258,7 @@ export default async function AuditReport({ params, searchParams }: {
                             type={issue.type}
                             url={issue.url}
                             recommendation={issue.fix}
-                            enabled={aiFixEnabled}
+                            enabled={report.hasAnalysis}
                           />
                         </div>
                       </li>
@@ -265,15 +268,16 @@ export default async function AuditReport({ params, searchParams }: {
               </section>
               <section className="rounded-xl border bg-card p-4 sm:p-6">
                 <h2 className="text-lg font-semibold">Crawl coverage</h2>
-                <p className="mt-2 text-sm text-muted-foreground">{scanned} of {report.pages.length} attempted pages scanned.</p>
+                <p className="mt-2 text-sm text-muted-foreground">{scanned} of {report.pages.length} attempted pages reliably scanned.</p>
                 <ul className="mt-4 divide-y">
                   {report.pages.map((page, index) => (
                     <li key={index} className="flex flex-wrap items-start justify-between gap-2 py-3 text-sm">
                       <div className="min-w-0 flex-1 basis-40">
                         <p className="break-all font-medium">{page.url || "Unknown page"}</p>
                         {page.error && <p className="mt-1 break-words text-xs text-muted-foreground">{page.error}</p>}
+                        {page.renderingNote && <p className="mt-1 break-words text-xs text-muted-foreground">{page.renderingNote}</p>}
                       </div>
-                      <span className={`rounded-full px-2.5 py-1 text-xs font-medium ${page.scanned ? "bg-accent text-accent-foreground" : "bg-muted text-muted-foreground"}`}>{page.scanned ? "Scanned" : "Not scanned"}{page.status !== null ? ` · HTTP ${page.status}` : ""}</span>
+                      <span className={`rounded-full px-2.5 py-1 text-xs font-medium ${page.scanned ? "bg-accent text-accent-foreground" : "bg-muted text-muted-foreground"}`}>{page.partial ? "Partial · not scored" : page.scanned ? "Scanned" : "Not scanned"}{page.status !== null ? ` · HTTP ${page.status}` : ""}</span>
                     </li>
                   ))}
                 </ul>
