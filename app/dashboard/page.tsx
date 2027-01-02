@@ -238,6 +238,7 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
               postDeleteEnabled={result.gmbPostDeleteEnabled}
               postRepublishEnabled={result.gmbPostRepublishEnabled}
               onboardingEnabled={result.gmbEnabled && process.env.GMB_ONBOARDING_ENABLED === "true"}
+              rankEnabled={result.gmbEnabled && process.env.GMB_RANK_ENABLED === "true"}
               connectionStatus={result.gmbStatus}
               callbackStatus={gmbCallbackStatus}
             />
