@@ -115,6 +115,11 @@ async function handlePdf(request: Request) {
     const site = process.env.NEXT_PUBLIC_SITE_URL;
     if (!site) return reply({ error: "Google Business Profile is not configured." }, 503);
     const origin = new URL(site);
+    const local = process.env.NODE_ENV !== "production" && ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname);
+    if ((origin.protocol !== "https:" && !(local && origin.protocol === "http:")) ||
+        origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash) {
+      return reply({ error: "Google Business Profile is not configured." }, 503);
+    }
     const fetchSite = request.headers.get("sec-fetch-site");
     if (request.headers.get("origin") !== origin.origin ||
         (fetchSite !== null && fetchSite !== "same-origin")) {
@@ -125,7 +130,7 @@ async function handlePdf(request: Request) {
     const { data: { user }, error: authError } = await supabase.auth.getUser();
     if (authError || !user) return reply({ error: "Sign in to continue." }, 401);
 
-    if (process.env.GMB_ENABLED !== "true") {
+    if (process.env.GMB_ENABLED !== "true" || process.env.GMB_PERFORMANCE_ENABLED !== "true") {
       return reply({ error: "Google Business Profile integration is not available yet." }, 503);
     }
 
