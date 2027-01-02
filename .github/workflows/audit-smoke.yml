@@ -1,0 +1,21 @@
+name: Audit smoke
+on:
+  push:
+    branches: ["dot/hardening-and-features"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  crawler:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build audit image
+        run: docker build --target smoke -t rankpulse-audit-smoke .
+      - name: Verify Chromium and SEO crawler
+        run: docker run --rm --init --ipc=host rankpulse-audit-smoke
