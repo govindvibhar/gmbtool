@@ -13,14 +13,19 @@ load.extensions[".ts"] = (module, filename) => {
 };
 
 const { normalizeCrawlUrl, isPublicCrawlIPv4, resolvePublicCrawlIPv4 } = load("../lib/crawler/url.ts");
-const { renderRequestUrl, permittedRenderMime, shouldRenderJavaScript, crawlWebsiteWithFetcher } = load("../lib/crawler/crawl.ts");
+const { parseRobots, renderRequestUrl, permittedRenderMime, shouldRenderJavaScript, crawlWebsiteWithFetcher } = load("../lib/crawler/crawl.ts");
 const { auditSeo } = load("../lib/audit/seo.ts");
 const { auditAnswerReadiness } = load("../lib/audit/answer-readiness.ts");
 
 const base = new URL("https://rankpulse-fixture.com/");
 const data = { url: base.href, wordCount: 0, h1Count: 0, title: "" };
+const robotsFixture = "User-agent: *\nDisallow: /blocked";
 
 async function securityTests() {
+  const isAllowed = parseRobots(robotsFixture);
+  assert.equal(isAllowed(base), true);
+  assert.equal(isAllowed(new URL("/blocked", base)), false);
+  assert.equal(isAllowed(new URL("/blocked?query=1", base)), false);
   for (const url of ["http://127.0.0.1/x", "http://169.254.169.254/x", "http://2130706433/", "http://[::1]/", "http://localhost/", "http://foo.internal/"]) {
     assert.throws(() => normalizeCrawlUrl(url));
     assert.equal(renderRequestUrl(url, base, "GET", "script"), null);
@@ -65,7 +70,7 @@ async function browserTests() {
   const fetcher = async (url) => {
     fetched.push(url.href);
     let type = "text/html", value = body, status = 200, headers = {};
-    if (url.pathname === "/robots.txt") { type = "text/plain"; value = "User-agent: *\\nDisallow: /blocked"; }
+    if (url.pathname === "/robots.txt") { type = "text/plain"; value = robotsFixture; }
     else if (url.pathname === "/app.js") { type = "application/javascript"; value = script; }
     else if (url.pathname === "/content.json") { type = "application/json"; value = JSON.stringify({title:"Rendered React-style app"}); }
     else if (url.pathname === "/about") { value = "<title>About</title><h1>About</h1>"; }
