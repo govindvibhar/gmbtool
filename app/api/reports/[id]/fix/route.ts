@@ -1,3 +1,6 @@
+import { generateStructured } from "@/lib/ai/structured";
+import { DraftQuotaError, releaseAiDraft, reserveAiDraft, type DraftLease } from "@/lib/billing/ai-draft-quota";
+import { hasPaidApiAccess } from "@/lib/billing/entitlements";
 import * as Sentry from "@sentry/nextjs";
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
@@ -6,8 +9,6 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
 
-const MODEL = "gemini-3.1-flash-lite";
-const HOUR = 60 * 60 * 1000;
 const sources = ["SEO", "AEO", "GEO", "AI"] as const;
 const severities = ["critical", "high", "medium", "low"] as const;
 const issueTypes = new Set([
@@ -23,8 +24,6 @@ type Severity = typeof severities[number];
 type IssueRequest = { source: Source; type: string; url: string };
 type FixDraft = { instructions: string; draft: string; verification: string };
 
-let active = false;
-const hourlyRequests: { userId: string; time: number }[] = [];
 
 const instruction = [
   "You are an SEO implementation assistant. Provide one practical fix draft for the supplied observed issue type and severity only.",
@@ -91,7 +90,7 @@ function parseIssue(value: unknown): IssueRequest | null {
   return { source: data.source as Source, type: data.type, url: data.url };
 }
 
-function findIssue(analysisValue: unknown, requested: IssueRequest): Severity | null {
+function findIssue(analysisValue: unknown, requested: IssueRequest): { severity: Severity; recommendation: string } | null {
   const analysis = record(analysisValue);
   if (analysis.version !== 1) return null;
   const gemini = record(analysis.gemini);
@@ -105,19 +104,15 @@ function findIssue(analysisValue: unknown, requested: IssueRequest): Severity | 
   const issue = candidates.map(record).find(value =>
     value.type === requested.type && value.url === requested.url && severities.some(severity => severity === value.severity),
   );
-  return issue ? issue.severity as Severity : null;
+  if (!issue) return null;
+  const fix = typeof issue.fix === "string" ? issue.fix.trim() : "";
+  const recommendation = fix && fix.length <= 1500 && !/[<>]|[\u0000-\u0008\u000b\u000c\u000e-\u001f]|(?:javascript|data):/i.test(fix)
+    ? fix : "Follow the standard recommendation in your saved report.";
+  return { severity: issue.severity as Severity, recommendation };
 }
 
 function parseDraft(value: unknown): FixDraft | null {
-  const candidates = list(record(value).candidates);
-  if (candidates.length !== 1) return null;
-  const candidate = record(candidates[0]);
-  if (candidate.finishReason !== "STOP") return null;
-  const text = list(record(candidate.content).parts).map(record)
-    .filter(part => part.thought !== true && typeof part.text === "string")
-    .map(part => part.text).join("");
-  if (!text || text.length > 8192) return null;
-  const result = record(JSON.parse(text) as unknown);
+  const result = record(value);
   const clean = (value: unknown, max: number): string | null => {
     if (typeof value !== "string") return null;
     const trimmed = value.trim();
@@ -131,19 +126,8 @@ function parseDraft(value: unknown): FixDraft | null {
   return instructions && draft && verification ? { instructions, draft, verification } : null;
 }
 
-function takeQuota(userId: string): boolean {
-  const now = Date.now();
-  while (hourlyRequests.length && hourlyRequests[0].time <= now - HOUR) hourlyRequests.shift();
-  if (active || hourlyRequests.length >= 30) return false;
-  const own = hourlyRequests.filter(request => request.userId === userId);
-  if (own.length >= 5 || own.some(request => request.time > now - 15000)) return false;
-  hourlyRequests.push({ userId, time: now });
-  active = true;
-  return true;
-}
-
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
-  let acquired = false;
+  let acquired: DraftLease | null = null;
 
   try {
     const site = process.env.NEXT_PUBLIC_SITE_URL;
@@ -159,12 +143,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     const supabase = await createClient();
     const { data: { user }, error: authError } = await supabase.auth.getUser();
     if (authError || !user) return reply({ error: "Sign in to generate a fix." }, 401);
-
-    const key = process.env.GEMINI_API_KEY?.trim();
-    const model = process.env.GEMINI_MODEL?.trim() || MODEL;
-    if (process.env.GEMINI_ENABLED !== "true" || !key || model !== MODEL) {
-      return reply({ error: "AI fix generation is not configured. Use the standard recommended fix in your report." }, 503);
-    }
 
     if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
       return reply({ error: "Expected a JSON request." }, 415);
@@ -184,72 +162,35 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       .maybeSingle<{ analysis: unknown }>();
 
     if (error) throw error;
-    const severity = data ? findIssue(data.analysis, requested) : null;
-    if (!severity) return reply({ error: "Report or issue not found." }, 404);
+    const issue = data ? findIssue(data.analysis, requested) : null;
+    if (!issue) return reply({ error: "Report or issue not found." }, 404);
 
-    if (!takeQuota(user.id)) {
-      return reply({ error: "AI fix limit reached or another fix is running. Please try again later." }, 429, 15);
+    acquired = await reserveAiDraft(user.id, "website_fix");
+
+    const result = await generateStructured({
+      entitled: await hasPaidApiAccess(supabase, user.id),
+      instruction, input: { type: requested.type, severity: issue.severity },
+      schema: {
+        type: "object",
+        properties: { instructions: { type: "string" }, draft: { type: "string" }, verification: { type: "string" } },
+        required: ["instructions", "draft", "verification"],
+      }, maxTokens: 2048, maxBytes: 64 * 1024, validate: parseDraft,
+    });
+    if (result.status === "completed") {
+      return reply({ status: "completed", source: result.source, model: result.model, ...result.value, requiresReview: true }, 200);
     }
-    acquired = true;
-
-    const timeout = AbortSignal.timeout(15000);
-    try {
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: instruction }] },
-            contents: [{ role: "user", parts: [{ text: JSON.stringify({ type: requested.type, severity }) }] }],
-            generationConfig: {
-              candidateCount: 1,
-              temperature: 0.2,
-              maxOutputTokens: 2048,
-              thinkingConfig: { thinkingLevel: "MINIMAL" },
-              responseMimeType: "application/json",
-              responseJsonSchema: {
-                type: "object",
-                properties: {
-                  instructions: { type: "string" },
-                  draft: { type: "string" },
-                  verification: { type: "string" },
-                },
-                required: ["instructions", "draft", "verification"],
-              },
-            },
-          }),
-          cache: "no-store",
-          redirect: "error",
-          signal: timeout,
-        },
-      );
-
-      if (!response.ok) {
-        await response.body?.cancel();
-        if (response.status === 429) return reply({ error: "AI provider limit reached. Try again later." }, 429, 60);
-        Sentry.captureException(new Error(`AI fix provider HTTP ${response.status}`));
-        return reply({ error: "AI fix generation is temporarily unavailable." }, 502);
-      }
-
-      const fix = parseDraft(await boundedJson(response, 64 * 1024));
-      if (!fix) throw new Error("Invalid AI draft.");
-      return reply({
-        status: "completed",
-        source: "gemini",
-        model: MODEL,
-        ...fix,
-        requiresReview: true,
-      }, 200);
-    } catch {
-      if (timeout.aborted) return reply({ error: "AI fix generation timed out. Please try again." }, 504);
-      Sentry.captureException(new Error("AI fix generation failed."));
-      return reply({ error: "Unable to generate an AI fix. Use your existing recommendation." }, 502);
-    }
-  } catch {
+    return reply({
+      status: "completed", source: "template", reason: result.reason,
+      instructions: "Review the issue and its evidence on your website before making a change.",
+      draft: issue.recommendation,
+      verification: "Check the updated page and run another audit when available. Keep intentional site settings and verify every change.",
+      requiresReview: true,
+    }, 200);
+  } catch (error) {
+    if (error instanceof DraftQuotaError) return reply({ error: error.message }, error.status, error.status === 429 ? 60 : undefined);
     Sentry.captureException(new Error("AI fix request failed."));
     return reply({ error: "Unable to generate a fix." }, 500);
   } finally {
-    if (acquired) active = false;
+    if (acquired) await releaseAiDraft(acquired);
   }
 }
