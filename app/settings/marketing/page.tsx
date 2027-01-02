@@ -4,6 +4,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { matchesContactFingerprint, verifiedContactFingerprints } from "@/lib/marketing/contact-identity";
 
 export const metadata: Metadata = { title: "Trial and messaging preferences | RankPulse", robots: { index: false, follow: false } };
 export const dynamic = "force-dynamic";
@@ -18,7 +19,8 @@ const CHANNELS = [
 
 type Channel = typeof CHANNELS[number]["id"];
 type Trial = { started_at: string; ends_at: string; ended_at: string | null };
-type Preference = { channel: Channel; granted: boolean; verified_at: string | null; changed_at: string };
+type Preference = { channel: Channel; granted: boolean; verified_at: string | null; changed_at: string; consent_version: string };
+type StoredContact = { channel: Channel; changed_at: string; destination_fingerprint: string | null };
 type Campaign = { channel: Channel; audited_at: string; created_at: string; consent_changed_at: string; drafts: unknown };
 type DraftPreview = { stage: "audit" | "improvement" | "upgrade"; proposedAt: string; message: string };
 
@@ -53,7 +55,7 @@ async function getWorkspace() {
   const { data: workspace, error } = await supabase.from("workspaces").select("id").eq("owner_id", user.id).maybeSingle<{ id: string }>();
   if (error) throw new Error("Marketing workspace lookup failed.");
   if (!workspace) return { status: "no_workspace" } as const;
-  return { status: "ready", supabase, workspaceId: workspace.id } as const;
+  return { status: "ready", supabase, workspaceId: workspace.id, user } as const;
 }
 
 async function startTrial() {
@@ -108,12 +110,27 @@ async function savePreference(formData: FormData) {
       if (context.status === "unauthenticated") destination = "/login";
       else if (context.status === "no_workspace") destination = "/dashboard";
       else {
-        const { error } = await context.supabase.rpc("record_lead_marketing_preference", {
-          p_channel: channel,
-          p_granted: granted === "true",
-        });
-        if (error) throw new Error("Marketing preference write failed.");
-        destination = PAGE + "?result=" + (granted === "true" ? "allowed" : "revoked");
+        const fingerprint = granted === "true" ? verifiedContactFingerprints(context.user, context.workspaceId)[channel as Channel] : undefined;
+        const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+        const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+        if (fingerprint && url && key) {
+          const admin = createAdminClient(url, key, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } });
+          const { data, error } = await admin.rpc("record_verified_lead_marketing_preference", {
+            p_workspace_id: context.workspaceId,
+            p_owner_id: context.user.id,
+            p_channel: channel,
+            p_destination_fingerprint: fingerprint,
+          });
+          if (error || data !== true) throw new Error("Verified marketing preference write failed.");
+          destination = PAGE + "?result=verified";
+        } else {
+          const { error } = await context.supabase.rpc("record_lead_marketing_preference", {
+            p_channel: channel,
+            p_granted: granted === "true",
+          });
+          if (error) throw new Error("Marketing preference write failed.");
+          destination = PAGE + "?result=" + (granted === "true" ? "allowed" : "revoked");
+        }
       }
     }
   } catch {
@@ -129,13 +146,32 @@ async function loadSettings() {
     const { supabase, workspaceId } = context;
     const [trial, preferences, subscription, campaign] = await Promise.all([
       supabase.from("lead_trials").select("started_at, ends_at, ended_at").eq("workspace_id", workspaceId).maybeSingle<Trial>(),
-      supabase.from("lead_marketing_preferences").select("channel, granted, verified_at, changed_at").eq("workspace_id", workspaceId).returns<Preference[]>(),
+      supabase.from("lead_marketing_preferences").select("channel, granted, verified_at, changed_at, consent_version").eq("workspace_id", workspaceId).returns<Preference[]>(),
       supabase.from("subscriptions").select("id").eq("workspace_id", workspaceId).maybeSingle<{ id: string }>(),
       supabase.from("lead_campaigns").select("channel, audited_at, created_at, consent_changed_at, drafts").eq("workspace_id", workspaceId).maybeSingle<Campaign>(),
     ]);
     if (trial.error || preferences.error || subscription.error) throw new Error("Trial settings lookup failed.");
     if (campaign.error) Sentry.captureException(new Error("Unable to read lead campaign history."));
-    return { status: "ready", trial: trial.data, preferences: preferences.data ?? [], hasSubscription: Boolean(subscription.data), campaign: campaign.error ? null : campaign.data, campaignUnavailable: Boolean(campaign.error) } as const;
+    const rows = preferences.data ?? [];
+    const fingerprints = verifiedContactFingerprints(context.user, workspaceId);
+    const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const availableContacts = url && key ? CHANNELS.filter(channel => Boolean(fingerprints[channel.id])).map(channel => channel.id) : [];
+    let verifiedChannels: Channel[] = [];
+    if (url && key && availableContacts.length && rows.some(row => row.granted && row.verified_at)) {
+      try {
+        const admin = createAdminClient(url, key, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } });
+        const { data: stored, error } = await admin.from("lead_marketing_preferences")
+          .select("channel, changed_at, destination_fingerprint").eq("workspace_id", workspaceId).returns<StoredContact[]>();
+        if (error || !Array.isArray(stored)) throw new Error("Contact verification lookup failed.");
+        verifiedChannels = rows.filter(row => row.granted && row.verified_at && row.consent_version === "rankpulse-trial-marketing-v1" &&
+          stored.some(contact => contact.channel === row.channel && contact.changed_at === row.changed_at &&
+            matchesContactFingerprint(fingerprints[row.channel], contact.destination_fingerprint))).map(row => row.channel);
+      } catch {
+        Sentry.captureException(new Error("Unable to confirm current contact verification."));
+      }
+    }
+    return { status: "ready", trial: trial.data, preferences: rows.map(row => ({ ...row, verifiedCurrent: verifiedChannels.includes(row.channel) })), availableContacts, hasSubscription: Boolean(subscription.data), campaign: campaign.error ? null : campaign.data, campaignUnavailable: Boolean(campaign.error) } as const;
   } catch {
     Sentry.captureException(new Error("Unable to load trial and messaging preferences."));
     return { status: "error" } as const;
@@ -160,7 +196,8 @@ function trialStatus(trial: Trial | null): string {
 }
 
 const notices = {
-  allowed: "Preference saved. Contact verification is required before promotional messages can be sent.",
+  allowed: "Preference saved. A confirmed account contact is required before verification.",
+  verified: "Permission is linked to your verified account contact. Message delivery is not active.",
   revoked: "Preference withdrawn.",
   "trial-started": "Your trial has started. No payment was collected.",
   "trial-exists": "This workspace already has a trial record.",
@@ -179,7 +216,7 @@ export default async function MarketingSettings({ searchParams }: { searchParams
   const drafts = campaign ? parseDrafts(campaign.drafts) : null;
   const channelLabel = campaign ? CHANNELS.find(channel => channel.id === campaign.channel)?.label : null;
   const currentConsent = loaded.status === "ready" && campaign ? loaded.preferences.find(preference => preference.channel === campaign.channel) : undefined;
-  const consentUnchanged = Boolean(currentConsent?.granted && currentConsent.verified_at && campaign && currentConsent.changed_at === campaign.consent_changed_at);
+  const consentUnchanged = Boolean(currentConsent?.granted && currentConsent.verifiedCurrent && campaign && currentConsent.changed_at === campaign.consent_changed_at);
   const notice = typeof params.result === "string" && Object.hasOwn(notices, params.result) ? notices[params.result as keyof typeof notices] : null;
 
   return (
@@ -216,19 +253,28 @@ export default async function MarketingSettings({ searchParams }: { searchParams
                 {CHANNELS.map(channel => {
                   const preference = loaded.preferences.find(item => item.channel === channel.id);
                   const allowed = preference?.granted === true;
+                  const verified = allowed && preference?.verifiedCurrent === true;
+                  const canVerify = loaded.availableContacts.includes(channel.id);
                   return (
                     <div key={channel.id} className="flex flex-wrap items-center justify-between gap-3 py-4">
-                      <div><p className="font-medium">{channel.label}</p><p className="mt-1 text-sm text-muted-foreground">{allowed ? preference?.verified_at ? "Allowed; contact verification recorded" : "Allowed; contact verification pending" : "Not allowed"}</p></div>
-                      <form action={savePreference}>
-                        <input name="channel" type="hidden" value={channel.id} />
-                        <input name="granted" type="hidden" value={allowed ? "false" : "true"} />
-                        <button type="submit" className="rounded-lg border px-4 py-2 text-sm font-medium hover:bg-muted">{allowed ? "Withdraw permission" : "Allow promotional messages"}<span className="sr-only"> via {channel.label}</span></button>
-                      </form>
+                      <div><p className="font-medium">{channel.label}</p><p className="mt-1 text-sm text-muted-foreground">{allowed ? verified ? "Allowed; current account contact verified" : canVerify ? "Allowed; reconfirm permission for current contact" : "Allowed; verified contact unavailable" : "Not allowed"}</p></div>
+                      <div className="flex flex-wrap gap-2">
+                        {allowed && !verified && canVerify && <form action={savePreference}>
+                          <input name="channel" type="hidden" value={channel.id} />
+                          <input name="granted" type="hidden" value="true" />
+                          <button type="submit" className="rounded-lg border px-4 py-2 text-sm font-medium hover:bg-muted">Reconfirm permission<span className="sr-only"> via {channel.label}</span></button>
+                        </form>}
+                        <form action={savePreference}>
+                          <input name="channel" type="hidden" value={channel.id} />
+                          <input name="granted" type="hidden" value={allowed ? "false" : "true"} />
+                          <button type="submit" className="rounded-lg border px-4 py-2 text-sm font-medium hover:bg-muted">{allowed ? "Withdraw permission" : "Allow promotional messages"}<span className="sr-only"> via {channel.label}</span></button>
+                        </form>
+                      </div>
                     </div>
                   );
                 })}
               </div>
-              <p className="mt-4 text-sm text-muted-foreground">Delivery is not active. Messages require separate contact verification before sending.</p>
+              <p className="mt-4 text-sm text-muted-foreground">Delivery is not active. Email uses your confirmed account email; phone channels require a confirmed account phone. Changing the contact requires renewed permission. Phone OTP enrollment is not available here yet.</p>
             </section>
             <section className="rounded-xl border bg-card p-5 sm:p-7" aria-labelledby="campaign-heading">
               <h2 id="campaign-heading" className="text-lg font-semibold">Campaign draft history</h2>
