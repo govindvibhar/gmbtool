@@ -18,7 +18,26 @@ const CHANNELS = [
 
 type Channel = typeof CHANNELS[number]["id"];
 type Trial = { started_at: string; ends_at: string; ended_at: string | null };
-type Preference = { channel: Channel; granted: boolean; verified_at: string | null };
+type Preference = { channel: Channel; granted: boolean; verified_at: string | null; changed_at: string };
+type Campaign = { channel: Channel; audited_at: string; created_at: string; consent_changed_at: string; drafts: unknown };
+type DraftPreview = { stage: "audit" | "improvement" | "upgrade"; proposedAt: string; message: string };
+
+const STAGE_LABELS = { audit: "Audit findings", improvement: "Improvement follow-up", upgrade: "Premium plan reminder" } as const;
+
+function parseDrafts(value: unknown): DraftPreview[] | null {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 3) return null;
+  const results: DraftPreview[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const row = item as Record<string, unknown>;
+    if ((row.stage !== "audit" && row.stage !== "improvement" && row.stage !== "upgrade") ||
+        typeof row.proposedAt !== "string" || !Number.isFinite(Date.parse(row.proposedAt)) ||
+        typeof row.message !== "string" || !row.message.startsWith("RankPulse: ") || row.message.length > 600 ||
+        row.status !== "draft" || row.sent !== false || results.some(existing => existing.stage === row.stage)) return null;
+    results.push({ stage: row.stage, proposedAt: row.proposedAt, message: row.message });
+  }
+  return results;
+}
 
 function trialDays(): number | null {
   const value = process.env.LEAD_TRIAL_DAYS ?? "";
@@ -108,13 +127,15 @@ async function loadSettings() {
     const context = await getWorkspace();
     if (context.status !== "ready") return context;
     const { supabase, workspaceId } = context;
-    const [trial, preferences, subscription] = await Promise.all([
+    const [trial, preferences, subscription, campaign] = await Promise.all([
       supabase.from("lead_trials").select("started_at, ends_at, ended_at").eq("workspace_id", workspaceId).maybeSingle<Trial>(),
-      supabase.from("lead_marketing_preferences").select("channel, granted, verified_at").eq("workspace_id", workspaceId).returns<Preference[]>(),
+      supabase.from("lead_marketing_preferences").select("channel, granted, verified_at, changed_at").eq("workspace_id", workspaceId).returns<Preference[]>(),
       supabase.from("subscriptions").select("id").eq("workspace_id", workspaceId).maybeSingle<{ id: string }>(),
+      supabase.from("lead_campaigns").select("channel, audited_at, created_at, consent_changed_at, drafts").eq("workspace_id", workspaceId).maybeSingle<Campaign>(),
     ]);
     if (trial.error || preferences.error || subscription.error) throw new Error("Trial settings lookup failed.");
-    return { status: "ready", trial: trial.data, preferences: preferences.data ?? [], hasSubscription: Boolean(subscription.data) } as const;
+    if (campaign.error) Sentry.captureException(new Error("Unable to read lead campaign history."));
+    return { status: "ready", trial: trial.data, preferences: preferences.data ?? [], hasSubscription: Boolean(subscription.data), campaign: campaign.error ? null : campaign.data, campaignUnavailable: Boolean(campaign.error) } as const;
   } catch {
     Sentry.captureException(new Error("Unable to load trial and messaging preferences."));
     return { status: "error" } as const;
@@ -154,6 +175,11 @@ export default async function MarketingSettings({ searchParams }: { searchParams
   if (loaded.status === "unauthenticated") redirect("/login");
   if (loaded.status === "no_workspace") redirect("/dashboard");
   const days = trialDays();
+  const campaign = loaded.status === "ready" ? loaded.campaign : null;
+  const drafts = campaign ? parseDrafts(campaign.drafts) : null;
+  const channelLabel = campaign ? CHANNELS.find(channel => channel.id === campaign.channel)?.label : null;
+  const currentConsent = loaded.status === "ready" && campaign ? loaded.preferences.find(preference => preference.channel === campaign.channel) : undefined;
+  const consentUnchanged = Boolean(currentConsent?.granted && currentConsent.verified_at && campaign && currentConsent.changed_at === campaign.consent_changed_at);
   const notice = typeof params.result === "string" && Object.hasOwn(notices, params.result) ? notices[params.result as keyof typeof notices] : null;
 
   return (
@@ -203,6 +229,25 @@ export default async function MarketingSettings({ searchParams }: { searchParams
                 })}
               </div>
               <p className="mt-4 text-sm text-muted-foreground">Delivery is not active. Messages require separate contact verification before sending.</p>
+            </section>
+            <section className="rounded-xl border bg-card p-5 sm:p-7" aria-labelledby="campaign-heading">
+              <h2 id="campaign-heading" className="text-lg font-semibold">Campaign draft history</h2>
+              {loaded.campaignUnavailable || (campaign && (!drafts || !channelLabel)) ? (
+                <p role="alert" className="mt-3 text-sm text-muted-foreground">Campaign history is temporarily unavailable.</p>
+              ) : campaign && drafts && channelLabel ? (
+                <>
+                  <div className="mt-3 flex flex-wrap items-center gap-2 text-sm"><span className="rounded-full bg-muted px-3 py-1 font-medium">Draft only</span><span>{channelLabel}</span><span className="text-muted-foreground">Audit: {dateLabel(campaign.audited_at)}</span></div>
+                  <p className="mt-3 text-sm text-muted-foreground">{consentUnchanged ? "Eligibility and consent must be rechecked before any future delivery." : "Consent has changed or is unverified. These drafts are not eligible for delivery."} No messages have been sent.</p>
+                  <ol className="mt-5 space-y-3">
+                    {drafts.map(draft => (
+                      <li key={draft.stage} className="rounded-lg border p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2"><p className="font-medium">{STAGE_LABELS[draft.stage]}</p><p className="text-xs text-muted-foreground">Proposed: {dateLabel(draft.proposedAt)}</p></div>
+                        <p className="mt-3 break-words text-sm">{draft.message}</p>
+                      </li>
+                    ))}
+                  </ol>
+                </>
+              ) : <p className="mt-3 text-sm text-muted-foreground">No campaign drafts yet. Drafts require a completed GBP audit, an active trial and verified marketing permission.</p>}
             </section>
           </div>
         )}
