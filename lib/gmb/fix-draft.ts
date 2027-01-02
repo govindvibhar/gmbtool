@@ -1,8 +1,7 @@
 import "server-only";
-import * as Sentry from "@sentry/nextjs";
+import { generateStructured } from "../ai/structured";
+import type { AiProvider } from "../ai/models";
 
-const MODEL = "gemini-3.1-flash-lite";
-const TIMEOUT = 12000;
 const MAX_RESPONSE_BYTES = 32 * 1024;
 
 const templates = {
@@ -33,7 +32,7 @@ export type GmbFixFallback = "disabled" | "not_configured" | "rate_limit" | "tim
 type Draft = { instructions: string; draft: string; verification: string };
 type BaseResult = Draft & { field: GmbFixField; requiresReview: true };
 export type GmbFixDraft =
-  | (BaseResult & { source: "gemini"; model: typeof MODEL })
+  | (BaseResult & { source: AiProvider; model: string })
   | (BaseResult & { source: "template"; reason: GmbFixFallback });
 
 export function isGmbFixField(value: unknown): value is GmbFixField {
@@ -60,32 +59,6 @@ const instruction = [
   "Do not promise rankings, automatic changes or guaranteed approval. Output plain text only, no links, markdown, code or scripts.",
 ].join(" ");
 
-async function boundedJson(response: Response): Promise<unknown> {
-  if (Number(response.headers.get("content-length")) > MAX_RESPONSE_BYTES || !response.body) {
-    await response.body?.cancel();
-    throw new Error("GBP draft response size invalid.");
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  let bytes = 0;
-  let text = "";
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > MAX_RESPONSE_BYTES) {
-        await reader.cancel();
-        throw new Error("GBP draft response too large.");
-      }
-      text += decoder.decode(value, { stream: true });
-    }
-    return JSON.parse(text + decoder.decode()) as unknown;
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 function clean(value: unknown, max: number): string | null {
   if (typeof value !== "string") return null;
   const text = value.trim();
@@ -95,16 +68,7 @@ function clean(value: unknown, max: number): string | null {
 }
 
 function parseDraft(value: unknown, field: GmbFixField): Draft | null {
-  const root = record(value);
-  if (!Array.isArray(root?.candidates) || root.candidates.length !== 1) return null;
-  const candidate = record(root.candidates[0]);
-  const content = record(candidate?.content);
-  if (candidate?.finishReason !== "STOP" || !Array.isArray(content?.parts)) return null;
-  const text = content.parts.map(record)
-    .filter((part) => part?.thought !== true && typeof part?.text === "string")
-    .map((part) => part?.text).join("");
-  if (!text || text.length > 8192) return null;
-  const draft = record(JSON.parse(text) as unknown);
+  const draft = record(value);
   if (!draft || Object.keys(draft).length !== 3) return null;
   const instructions = clean(draft.instructions, 800);
   const verification = clean(draft.verification, 500);
@@ -122,66 +86,13 @@ function parseDraft(value: unknown, field: GmbFixField): Draft | null {
   return { instructions, draft: proposed, verification };
 }
 
-export async function generateGmbFixDraft(field: GmbFixField): Promise<GmbFixDraft> {
+export async function generateGmbFixDraft(field: GmbFixField, entitled = false): Promise<GmbFixDraft> {
   if (!isGmbFixField(field)) throw new Error("Unsupported GBP draft field.");
-  if (process.env.GMB_ENABLED !== "true" || process.env.GEMINI_ENABLED !== "true") return fallback(field, "disabled");
-
-  const key = process.env.GEMINI_API_KEY?.trim();
-  const model = process.env.GEMINI_MODEL?.trim() || MODEL;
-  if (!key || model !== MODEL) return fallback(field, "not_configured");
-
-  const timeout = AbortSignal.timeout(TIMEOUT);
-  try {
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: instruction }] },
-          contents: [{ role: "user", parts: [{ text: JSON.stringify({ field, template: templates[field] }) }] }],
-          generationConfig: {
-            candidateCount: 1,
-            temperature: 0.2,
-            maxOutputTokens: 1500,
-            thinkingConfig: { thinkingLevel: "MINIMAL" },
-            responseMimeType: "application/json",
-            responseJsonSchema: {
-              type: "object",
-              properties: {
-                instructions: { type: "string" },
-                draft: { type: "string" },
-                verification: { type: "string" },
-              },
-              required: ["instructions", "draft", "verification"],
-            },
-          },
-        }),
-        signal: timeout,
-        redirect: "error",
-        cache: "no-store",
-      },
-    );
-
-    if (!response.ok) {
-      await response.body?.cancel();
-      if (response.status === 429) return fallback(field, "rate_limit");
-      Sentry.captureException(new Error("GBP draft provider request failed."));
-      return fallback(field, "provider_error");
-    }
-
-    try {
-      const draft = parseDraft(await boundedJson(response), field);
-      if (!draft) throw new Error("Invalid GBP draft.");
-      return { ...draft, field, source: "gemini", model: MODEL, requiresReview: true };
-    } catch {
-      if (timeout.aborted) return fallback(field, "timeout");
-      Sentry.captureException(new Error("GBP draft provider response invalid."));
-      return fallback(field, "invalid_response");
-    }
-  } catch {
-    if (timeout.aborted) return fallback(field, "timeout");
-    Sentry.captureException(new Error("GBP draft generation failed."));
-    return fallback(field, "provider_error");
-  }
+  if (!entitled || process.env.GMB_ENABLED !== "true") return fallback(field, "disabled");
+  const result = await generateStructured({
+    entitled, instruction, input: { field, template: templates[field] }, schema: { type: "object", properties: { instructions: { type: "string" }, draft: { type: "string" }, verification: { type: "string" } }, required: ["instructions", "draft", "verification"] }, maxTokens: 1500, maxBytes: MAX_RESPONSE_BYTES,
+    validate: value => parseDraft(value, field),
+  });
+  if (result.status === "completed") return { ...result.value, field, source: result.source, model: result.model, requiresReview: true };
+  return fallback(field, result.reason);
 }

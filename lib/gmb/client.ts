@@ -1,5 +1,6 @@
 import "server-only";
 import * as Sentry from "@sentry/nextjs";
+import { validatedGoogleReviewUri } from "./review-link";
 
 const ACCOUNT_API = "https://mybusinessaccountmanagement.googleapis.com/v1";
 const BUSINESS_API = "https://mybusinessbusinessinformation.googleapis.com/v1";
@@ -83,6 +84,7 @@ export interface GmbLocation extends GmbLocationSummary {
   metadata: {
     placeId: string | null;
     mapsUri: string | null;
+    newReviewUri: string | null;
     hasGoogleUpdated: boolean | null;
     hasPendingEdits: boolean | null;
     hasVoiceOfMerchant: boolean | null;
@@ -247,6 +249,7 @@ function parseLocation(value: unknown): GmbLocation {
     metadata: {
       placeId: text(metadata.placeId, 256),
       mapsUri: webUrl(metadata.mapsUri),
+      newReviewUri: validatedGoogleReviewUri(metadata.newReviewUri),
       hasGoogleUpdated: flag(metadata.hasGoogleUpdated),
       hasPendingEdits: flag(metadata.hasPendingEdits),
       hasVoiceOfMerchant: flag(metadata.hasVoiceOfMerchant),

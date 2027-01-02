@@ -1,8 +1,7 @@
 import "server-only";
-import * as Sentry from "@sentry/nextjs";
+import { generateStructured } from "../ai/structured";
+import type { AiProvider } from "../ai/models";
 
-const MODEL = "gemini-3.1-flash-lite";
-const TIMEOUT_MS = 12000;
 const MAX_RESPONSE_BYTES = 32 * 1024;
 const MAX_REPLY_CHARS = 600;
 
@@ -31,7 +30,7 @@ type ReplyDraft = {
 };
 
 export type GmbReviewReplyDraft =
-  | (ReplyDraft & { source: "gemini"; model: typeof MODEL })
+  | (ReplyDraft & { source: AiProvider; model: string })
   | (ReplyDraft & { source: "template"; reason: GmbReplyFallback });
 
 export function isGmbReplyLanguage(value: unknown): value is GmbReplyLanguage {
@@ -62,43 +61,8 @@ function record(value: unknown): Record<string, unknown> | null {
     ? value as Record<string, unknown> : null;
 }
 
-async function boundedJson(response: Response): Promise<unknown> {
-  if (Number(response.headers.get("content-length")) > MAX_RESPONSE_BYTES || !response.body) {
-    await response.body?.cancel();
-    throw new Error("GBP reply draft response too large.");
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  let bytes = 0;
-  let text = "";
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > MAX_RESPONSE_BYTES) {
-        await reader.cancel();
-        throw new Error("GBP reply draft response too large.");
-      }
-      text += decoder.decode(value, { stream: true });
-    }
-    return JSON.parse(text + decoder.decode()) as unknown;
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 function parseDraft(value: unknown, language: GmbReplyLanguage): string | null {
-  const root = record(value);
-  if (!Array.isArray(root?.candidates) || root.candidates.length !== 1) return null;
-  const candidate = record(root.candidates[0]);
-  const content = record(candidate?.content);
-  if (candidate?.finishReason !== "STOP" || !Array.isArray(content?.parts)) return null;
-  const text = content.parts.map(record)
-    .filter((part) => part?.thought !== true && typeof part?.text === "string")
-    .map((part) => part?.text).join("");
-  if (!text || text.length > 4096) return null;
-  const result = record(JSON.parse(text) as unknown);
+  const result = record(value);
   if (!result || Object.keys(result).length !== 1 || typeof result.draft !== "string") return null;
 
   const draft = result.draft.trim();
@@ -115,59 +79,14 @@ function parseDraft(value: unknown, language: GmbReplyLanguage): string | null {
 export async function generateGmbReviewReply(
   tone: GmbReplyTone,
   language: GmbReplyLanguage,
+  entitled = false,
 ): Promise<GmbReviewReplyDraft> {
   if (!isGmbReplyTone(tone) || !isGmbReplyLanguage(language)) throw new Error("Unsupported review reply preferences.");
-  if (process.env.GMB_ENABLED !== "true" || process.env.GEMINI_ENABLED !== "true") return fallback(tone, language, "disabled");
-
-  const key = process.env.GEMINI_API_KEY?.trim();
-  const model = process.env.GEMINI_MODEL?.trim() || MODEL;
-  if (!key || model !== MODEL) return fallback(tone, language, "not_configured");
-
-  const timeout = AbortSignal.timeout(TIMEOUT_MS);
-  try {
-    const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: instruction }] },
-        contents: [{ role: "user", parts: [{ text: JSON.stringify({ tone, language, example: templates[language][tone] }) }] }],
-        generationConfig: {
-          candidateCount: 1,
-          temperature: 0.3,
-          maxOutputTokens: 900,
-          thinkingConfig: { thinkingLevel: "MINIMAL" },
-          responseMimeType: "application/json",
-          responseJsonSchema: {
-            type: "object",
-            properties: { draft: { type: "string" } },
-            required: ["draft"],
-          },
-        },
-      }),
-      signal: timeout,
-      redirect: "error",
-      cache: "no-store",
-    });
-
-    if (!response.ok) {
-      await response.body?.cancel();
-      if (response.status === 429) return fallback(tone, language, "rate_limit");
-      Sentry.captureException(new Error("GBP reply draft provider request failed."));
-      return fallback(tone, language, "provider_error");
-    }
-
-    try {
-      const draft = parseDraft(await boundedJson(response), language);
-      if (!draft) throw new Error("Invalid GBP review reply draft.");
-      return { tone, language, draft, source: "gemini", model: MODEL, requiresReview: true };
-    } catch {
-      if (timeout.aborted) return fallback(tone, language, "timeout");
-      Sentry.captureException(new Error("GBP reply draft response invalid."));
-      return fallback(tone, language, "invalid_response");
-    }
-  } catch {
-    if (timeout.aborted) return fallback(tone, language, "timeout");
-    Sentry.captureException(new Error("GBP reply draft generation failed."));
-    return fallback(tone, language, "provider_error");
-  }
+  if (!entitled || process.env.GMB_ENABLED !== "true") return fallback(tone, language, "disabled");
+  const result = await generateStructured({
+    entitled, instruction, input: { tone, language, example: templates[language][tone] }, schema: { type: "object", properties: { draft: { type: "string" } }, required: ["draft"] }, maxTokens: 900, maxBytes: MAX_RESPONSE_BYTES,
+    validate: value => parseDraft(value, language),
+  });
+  if (result.status === "completed") return { tone, language, draft: result.value, source: result.source, model: result.model, requiresReview: true };
+  return fallback(tone, language, result.reason);
 }

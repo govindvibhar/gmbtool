@@ -216,7 +216,7 @@ export async function getGmbPerformance(
   startDate: string,
   endDate: string,
 ): Promise<GmbPerformanceReport> {
-  if (process.env.GMB_ENABLED !== "true") fail("disabled");
+  if (process.env.GMB_ENABLED !== "true" || process.env.GMB_PERFORMANCE_ENABLED !== "true") fail("disabled");
   if (typeof accessToken !== "string" || !/^[\x21-\x7e]{1,4096}$/.test(accessToken)) fail("invalid_input");
   const url = buildGmbPerformanceUrl(locationName, startDate, endDate);
   const signal = AbortSignal.timeout(TIMEOUT_MS);
