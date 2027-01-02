@@ -210,6 +210,7 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
           <nav aria-label="Workspace navigation" className="flex flex-wrap items-center gap-3 sm:gap-5">
             <Link href="/pricing" className="text-sm font-medium text-primary hover:underline">Pricing</Link>
             <Link href="/settings" className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline"><Settings className="size-4" aria-hidden="true" /> Billing settings</Link>
+            <Link href="/settings/marketing" className="text-sm font-medium text-primary hover:underline">Trial &amp; messages</Link>
             <form action={logout}><button type="submit" className="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm font-medium hover:bg-muted"><LogOut className="size-4" aria-hidden="true" /> Sign out</button></form>
           </nav>
         </div>
