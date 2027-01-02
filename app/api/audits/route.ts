@@ -7,6 +7,7 @@ import { auditSeo, type SeoAudit } from "@/lib/audit/seo";
 import type { CrawlResult } from "@/lib/crawler/crawl";
 import { CrawlUrlError, normalizeCrawlUrl } from "@/lib/crawler/url";
 import { createClient } from "@/lib/supabase/server";
+import { hasPaidApiAccess } from "@/lib/billing/entitlements";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -99,7 +100,9 @@ async function readJson(request: Request): Promise<unknown> {
 function reservationFailure(message: string) {
   switch (message) {
     case "AUDIT_BUSY":
-      return reply({ error: "Another website audit is running. Try again shortly." }, 429, 30);
+      return reply({ error: "Audit capacity is currently full. Try again shortly." }, 429, 30);
+    case "AUDIT_WORKSPACE_BUSY":
+      return reply({ error: "You already have a running audit." }, 429, 30);
     case "AUDIT_COOLDOWN":
       return reply({ error: "Please wait five minutes between audits." }, 429, 300);
     case "AUDIT_DAILY_LIMIT":
@@ -245,11 +248,11 @@ export async function POST(request: Request) {
       );
     }
 
-    const scanned = result.pages.filter((page) => page.data !== null).length;
+    const scanned = result.pages.filter((page) => page.data !== null && !("rendering" in page && page.rendering === "partial")).length;
 
     if (!scanned) {
       return await fail(
-        result.pages[0]?.error ?? "No HTML pages could be scanned.",
+        result.pages.some(page => "rendering" in page && page.rendering === "partial") ? "JavaScript rendering was incomplete; no page could be reliably scored." : result.pages[0]?.error ?? "No HTML pages could be scanned.",
         422,
       );
     }
@@ -268,12 +271,12 @@ export async function POST(request: Request) {
       const readiness = auditAnswerReadiness(result);
 
       if (seo.score === null) {
-        return await fail("No scored website pages were available.", 422);
+        return await fail("JavaScript rendering was incomplete or no page could be reliably scored.", 422);
       }
 
       let gemini: GeminiAudit;
       try {
-        gemini = await auditWithGemini(result, seo, readiness);
+        gemini = await auditWithGemini(result, seo, readiness, await hasPaidApiAccess(supabase, user.id));
       } catch {
         Sentry.captureException(new Error("Gemini analysis could not be completed."));
         gemini = { status: "failed", reason: "provider_error" };
