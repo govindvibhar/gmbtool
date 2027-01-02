@@ -1,6 +1,8 @@
 import * as Sentry from "@sentry/nextjs";
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
+import { compareGmbCompetitors, type GmbCompetitorPoint } from "@/lib/gmb/competitor-comparison";
+import { interpretNormalizedGmbRanking } from "@/lib/gmb/local-rank-parser";
 import { buildGmbWeeklyRankHistory, type GmbRankHistoryConfig, type GmbRankHistoryScan } from "@/lib/gmb/local-rank-history";
 import {
   summarizeGmbRankGrid,
@@ -128,12 +130,14 @@ async function handle(request: Request) {
     const keywordId = params.get("keywordId");
     const scanId = params.get("scanId");
     const history = params.get("history");
-    if (keys.length !== 2 + Number(scanId !== null) + Number(history !== null) ||
+    const comparison = params.get("comparison");
+    if (keys.length !== 2 + Number(scanId !== null) + Number(history !== null) + Number(comparison !== null) ||
         new Set(keys).size !== keys.length ||
-        keys.some((key) => !["locationName", "keywordId", "scanId", "history"].includes(key)) ||
+        keys.some((key) => !["locationName", "keywordId", "scanId", "history", "comparison"].includes(key)) ||
         !locationName || !LOCATION.test(locationName) || !keywordId || !UUID.test(keywordId) ||
         (scanId !== null && !UUID.test(scanId)) ||
-        (history !== null && (history !== "1" || scanId === null))) {
+        (history !== null && (history !== "1" || scanId === null)) ||
+        (comparison !== null && (comparison !== "1" || scanId === null || history !== null))) {
       return reply({ error: "Choose a valid location, keyword and scan." }, 400);
     }
     const supabase = await createClient();
@@ -165,6 +169,29 @@ async function handle(request: Request) {
     if (scanError) throw new Error("Scan lookup failed.");
     if (!scanRow) return reply({ error: "Ranking scan not found." }, 404);
     const scan = serializeScan(scanRow);
+    if (comparison === "1") {
+      if (scan.status !== "completed" && scan.status !== "partial") {
+        return reply({ error: "Wait for the scan to finish before comparing competitors." }, 409);
+      }
+      const { data, error } = await supabase.from("gmb_rank_points")
+        .select("grid_row,grid_col,status,rank,normalized_results").eq("scan_id", scan.id)
+        .order("grid_row").order("grid_col").limit(scan.gridSize ** 2 + 1)
+        .returns<(Pick<PointRow, "grid_row" | "grid_col" | "status" | "rank"> & { normalized_results: unknown })[]>();
+      if (error || !data || data.length > scan.gridSize ** 2) throw new Error("Competitor rank point lookup failed.");
+      const points: GmbCompetitorPoint[] = data.map((row) => {
+        const grid = { gridRow: row.grid_row, gridCol: row.grid_col };
+        if (row.normalized_results === null || (row.status !== "ranked" && row.status !== "not_found")) {
+          return { ...grid, status: row.status === "error" ? "error" : "pending", results: null };
+        }
+        const verified = interpretNormalizedGmbRanking(row.normalized_results, scanRow.target_place_id, scan.searchDepth);
+        if (verified.status !== row.status || verified.rank !== row.rank) throw new Error("Inconsistent competitor rank point.");
+        return { ...grid, status: "checked", results: row.normalized_results };
+      });
+      const result = compareGmbCompetitors({
+        targetPlaceId: scanRow.target_place_id, gridSize: scan.gridSize, searchDepth: scan.searchDepth, points,
+      });
+      return reply({ scanId: scan.id, comparison: result }, 200);
+    }
     if (history === "1") {
       if (!/^[A-Za-z0-9_-]{1,255}$/.test(scanRow.target_place_id)) throw new Error("Invalid stored place.");
       const config: GmbRankHistoryConfig = {
