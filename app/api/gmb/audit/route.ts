@@ -290,6 +290,7 @@ async function handleAudit(request: Request) {
     return reply({
       locationName,
       audit,
+      reviewUri: location.metadata.newReviewUri,
       auditedAt,
       actionPlan,
       actionProgress,
