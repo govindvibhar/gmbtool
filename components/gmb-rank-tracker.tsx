@@ -8,6 +8,16 @@ import { type GmbRankGridSize } from "@/lib/gmb/local-rank-grid";
 type Keyword = { id: string; keyword: string; gridSize: GmbRankGridSize; spacingM: number };
 type Scan = Omit<GmbRankHeatmapProps["scan"], "points">;
 type Detail = GmbRankHeatmapProps["scan"];
+type Week = {
+  weekStart: string;
+  scanId: string | null;
+  visibility: number | null;
+  top3: number | null;
+  averageRank: number | null;
+  visibilityChange: number | null;
+  improved: number | null;
+  declined: number | null;
+};
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const control = "min-h-11 w-full rounded-lg border bg-background px-3 py-2 text-sm disabled:opacity-60";
@@ -63,6 +73,66 @@ function detailRow(value: unknown): Detail {
   return { ...scan, points };
 }
 
+function metric(value: unknown, min: number, max: number): number | null {
+  if (value === null) return null;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max) {
+    throw new Error("Invalid rank history metric.");
+  }
+  return value;
+}
+
+function weekRow(value: unknown): Week {
+  const row = record(value);
+  if (typeof row.weekStart !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(row.weekStart) ||
+      !Number.isFinite(Date.parse(row.weekStart)) ||
+      (row.scanId !== null && (typeof row.scanId !== "string" || !UUID.test(row.scanId)))) {
+    throw new Error("Invalid rank history week.");
+  }
+  if (row.summary === null) {
+    if (row.scanId !== null || row.movement !== null) throw new Error("Invalid missing rank week.");
+    return { weekStart: row.weekStart, scanId: null, visibility: null, top3: null, averageRank: null, visibilityChange: null, improved: null, declined: null };
+  }
+  if (!row.scanId) throw new Error("Invalid rank history reference.");
+  const summary = record(row.summary);
+  const movement = row.movement === null ? null : record(row.movement);
+  return {
+    weekStart: row.weekStart,
+    scanId: row.scanId,
+    visibility: metric(summary.rankedPercent, 0, 100),
+    top3: metric(summary.top3Percent, 0, 100),
+    averageRank: metric(summary.averageRank, 1, 100),
+    visibilityChange: movement ? metric(movement.rankedPercentagePointChange, -100, 100) : null,
+    improved: movement ? metric(movement.improvedPoints, 0, 49) : null,
+    declined: movement ? metric(movement.declinedPoints, 0, 49) : null,
+  };
+}
+
+function displayMetric(value: number | null, suffix = "") {
+  return value === null ? "—" : value.toLocaleString(undefined, { maximumFractionDigits: 2 }) + suffix;
+}
+
+function RankHistory({ weeks }: { weeks: Week[] }) {
+  return (
+    <section aria-label="Weekly ranking history" className="min-w-0 rounded-xl border bg-card p-3 sm:p-5">
+      <h3 className="font-semibold">12-week ranking trend</h3>
+      <p className="mt-1 text-xs text-muted-foreground">Only completed scans with identical settings. Weeks start Monday (UTC). A missing week is not a zero rank.</p>
+      <div className="mt-4 space-y-2">
+        {weeks.map((week) => (
+          <div key={week.weekStart} className="grid gap-2 rounded-lg border p-3 sm:grid-cols-[minmax(100px,1fr)_repeat(4,minmax(0,1fr))] sm:items-center">
+            <div className="text-sm font-medium">{week.weekStart}</div>
+            {week.scanId ? <>
+              <div className="min-w-0"><p className="text-xs text-muted-foreground">Visibility</p><p className="text-sm font-semibold tabular-nums">{displayMetric(week.visibility, "%")}</p><div className="mt-1 h-1.5 overflow-hidden rounded bg-muted"><div className="h-full bg-primary" style={{ width: (week.visibility ?? 0) + "%" }} /></div></div>
+              <div><p className="text-xs text-muted-foreground">Top 3</p><p className="text-sm font-semibold tabular-nums">{displayMetric(week.top3, "%")}</p></div>
+              <div><p className="text-xs text-muted-foreground">Average rank</p><p className="text-sm font-semibold tabular-nums">{displayMetric(week.averageRank)}</p></div>
+              <div><p className="text-xs text-muted-foreground">Week change</p><p className="text-sm font-semibold tabular-nums">{week.visibilityChange !== null ? (week.visibilityChange > 0 ? "+" : "") + displayMetric(week.visibilityChange, " pp") : "—"}</p>{week.improved !== null && week.declined !== null && <p className="text-xs text-muted-foreground">{week.improved} up · {week.declined} down</p>}</div>
+            </> : <p className="text-sm text-muted-foreground sm:col-span-4">No completed scan</p>}
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 async function request(url: string, signal: AbortSignal, body?: Record<string, unknown>) {
   const response = await fetch(url, {
     method: body ? "POST" : "GET",
@@ -84,6 +154,7 @@ export function GmbRankTracker({ locationName }: { locationName: string }) {
   const [selected, setSelected] = useState("");
   const [scans, setScans] = useState<Scan[]>([]);
   const [detail, setDetail] = useState<Detail | null>(null);
+  const [history, setHistory] = useState<{ scanId: string; weeks: Week[] } | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [term, setTerm] = useState("");
   const [latitude, setLatitude] = useState("");
@@ -151,6 +222,17 @@ export function GmbRankTracker({ locationName }: { locationName: string }) {
     const scan = detailRow(data.scan);
     if (scan.id !== scanId) throw new Error("Unexpected scan.");
     setDetail(scan);
+    setHistory(null);
+  }
+
+  async function loadHistory(keywordId: string, scanId: string, signal: AbortSignal) {
+    const data = await request(resultsUrl(keywordId, scanId) + "&history=1", signal);
+    if (data.scanId !== scanId || !Array.isArray(data.weeks) || data.weeks.length !== 12) {
+      throw new Error("Invalid ranking history.");
+    }
+    const weeks = data.weeks.map(weekRow);
+    if (new Set(weeks.map((week) => week.weekStart)).size !== 12) throw new Error("Duplicate history week.");
+    setHistory({ scanId, weeks });
   }
 
   function createKeyword(event: FormEvent) {
@@ -177,6 +259,7 @@ export function GmbRankTracker({ locationName }: { locationName: string }) {
       setSelected(keyword.id);
       setScans([]);
       setDetail(null);
+      setHistory(null);
       setTerm("");
       setMessage("Keyword saved. No ranking requests were sent.");
       await loadScans(keyword.id, signal);
@@ -254,7 +337,7 @@ export function GmbRankTracker({ locationName }: { locationName: string }) {
           <label className="block text-sm">Saved keyword
             <select className={control} value={selected} disabled={busy} onChange={(e) => {
               const id = e.target.value;
-              setSelected(id); setScans([]); setDetail(null); setHasMore(false);
+              setSelected(id); setScans([]); setDetail(null); setHistory(null); setHasMore(false);
               if (id) void run((signal) => loadScans(id, signal));
             }}>
               <option value="">Choose a keyword</option>
@@ -286,7 +369,13 @@ export function GmbRankTracker({ locationName }: { locationName: string }) {
       {error && <p role="alert" className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">{error}</p>}
       {message && <p role="status" className="rounded-md bg-muted p-3 text-sm">{message}</p>}
       {busy && <p role="status" className="text-sm text-muted-foreground">Loading…</p>}
-      {detail && <GmbRankHeatmap scan={detail} />}
+      {detail && <>
+        <GmbRankHeatmap scan={detail} />
+        <button type="button" className={button} disabled={busy || !keyword} onClick={() => keyword && void run((signal) => loadHistory(keyword.id, detail.id, signal))}>
+          {history?.scanId === detail.id ? "Refresh 12-week trend" : "View 12-week ranking trend"}
+        </button>
+        {history?.scanId === detail.id && <RankHistory weeks={history.weeks} />}
+      </>}
     </section>
   );
 }
