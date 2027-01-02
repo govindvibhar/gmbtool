@@ -3,6 +3,7 @@ import * as Sentry from "@sentry/nextjs";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { GmbAuditResult } from "../gmb/audit";
 import { buildLeadConversionDrafts } from "./draft-plan";
+import { matchesContactFingerprint, type ContactFingerprints, type MarketingChannel } from "./contact-identity";
 
 const CHANNEL_PRIORITY = ["email", "whatsapp", "rcs", "sms"] as const;
 const CONSENT_VERSION = "rankpulse-trial-marketing-v1";
@@ -10,11 +11,12 @@ const DEADLINE_MS = 4000;
 
 type TrialRecord = { started_at: string; ends_at: string; ended_at: string | null };
 type Preference = {
-  channel: string;
+  channel: MarketingChannel;
   granted: boolean;
   changed_at: string;
   verified_at: string | null;
   consent_version: string;
+  destination_fingerprint: string | null;
 };
 type CampaignContext = {
   workspaceId: string;
@@ -24,19 +26,21 @@ type CampaignContext = {
   connectionVersion: string;
   auditedAt: string;
   audit: GmbAuditResult;
+  contactFingerprints?: ContactFingerprints;
 };
 
 export type LeadCampaignStatus = "disabled" | "ineligible" | "created" | "exists" | "unavailable";
 
 export async function persistLeadCampaignDrafts(admin: SupabaseClient, context: CampaignContext): Promise<LeadCampaignStatus> {
   if (process.env.LEAD_CAMPAIGN_DRAFTS_ENABLED !== "true") return "disabled";
+  if (!CHANNEL_PRIORITY.some(channel => context.contactFingerprints?.[channel])) return "ineligible";
 
   try {
     const signal = AbortSignal.timeout(DEADLINE_MS);
     const [trial, preferences, subscription] = await Promise.all([
       admin.from("lead_trials").select("started_at, ends_at, ended_at")
         .eq("workspace_id", context.workspaceId).abortSignal(signal).maybeSingle<TrialRecord>(),
-      admin.from("lead_marketing_preferences").select("channel, granted, changed_at, verified_at, consent_version")
+      admin.from("lead_marketing_preferences").select("channel, granted, changed_at, verified_at, consent_version, destination_fingerprint")
         .eq("workspace_id", context.workspaceId).abortSignal(signal).returns<Preference[]>(),
       admin.from("subscriptions").select("id").eq("workspace_id", context.workspaceId)
         .abortSignal(signal).maybeSingle<{ id: string }>(),
@@ -49,7 +53,8 @@ export async function persistLeadCampaignDrafts(admin: SupabaseClient, context: 
       const changed = Date.parse(preference.changed_at);
       const verified = preference.verified_at === null ? NaN : Date.parse(preference.verified_at);
       return preference.granted === true && preference.consent_version === CONSENT_VERSION &&
-        Number.isFinite(changed) && Number.isFinite(verified) && changed <= verified && verified <= now;
+        Number.isFinite(changed) && Number.isFinite(verified) && changed <= verified && verified <= now &&
+        matchesContactFingerprint(context.contactFingerprints?.[preference.channel], preference.destination_fingerprint);
     });
     const channel = CHANNEL_PRIORITY.find(candidate => eligible.filter(preference => preference.channel === candidate).length === 1);
     const preference = eligible.find(candidate => candidate.channel === channel);
