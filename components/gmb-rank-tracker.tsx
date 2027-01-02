@@ -1,0 +1,292 @@
+"use client";
+
+import * as Sentry from "@sentry/nextjs";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { GmbRankHeatmap, type GmbRankHeatmapProps } from "@/components/gmb-rank-heatmap";
+import { type GmbRankGridSize } from "@/lib/gmb/local-rank-grid";
+
+type Keyword = { id: string; keyword: string; gridSize: GmbRankGridSize; spacingM: number };
+type Scan = Omit<GmbRankHeatmapProps["scan"], "points">;
+type Detail = GmbRankHeatmapProps["scan"];
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const control = "min-h-11 w-full rounded-lg border bg-background px-3 py-2 text-sm disabled:opacity-60";
+const button = "inline-flex min-h-11 items-center justify-center rounded-lg border bg-background px-4 py-2 text-sm font-medium disabled:opacity-50 hover:bg-muted";
+const primary = "inline-flex min-h-11 items-center justify-center rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-50";
+
+class RequestError extends Error {}
+
+function record(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid response.");
+  return value as Record<string, unknown>;
+}
+
+function keywordRow(value: unknown): Keyword {
+  const row = record(value);
+  if (typeof row.id !== "string" || !UUID.test(row.id) || typeof row.keyword !== "string" ||
+      row.keyword.length < 1 || row.keyword.length > 180 ||
+      (row.gridSize !== 3 && row.gridSize !== 5 && row.gridSize !== 7) ||
+      typeof row.spacingM !== "number" || !Number.isInteger(row.spacingM) ||
+      row.spacingM < 100 || row.spacingM > 5000) throw new Error("Invalid keyword.");
+  return { id: row.id, keyword: row.keyword, gridSize: row.gridSize, spacingM: row.spacingM };
+}
+
+function scanRow(value: unknown): Scan {
+  const row = record(value);
+  const keyword = keywordRow(row);
+  if (typeof row.searchDepth !== "number" || !Number.isInteger(row.searchDepth) ||
+      row.searchDepth < 1 || row.searchDepth > 100 ||
+      (row.status !== "queued" && row.status !== "running" && row.status !== "completed" &&
+        row.status !== "partial" && row.status !== "failed") ||
+      typeof row.requestedAt !== "string" || !Number.isFinite(Date.parse(row.requestedAt))) {
+    throw new Error("Invalid scan.");
+  }
+  return { ...keyword, searchDepth: row.searchDepth, status: row.status, requestedAt: row.requestedAt };
+}
+
+function detailRow(value: unknown): Detail {
+  const row = record(value);
+  const scan = scanRow(row);
+  if (!Array.isArray(row.points) || row.points.length > scan.gridSize ** 2) throw new Error("Invalid rank points.");
+  const points: Detail["points"] = row.points.map((point: unknown) => {
+    const p = record(point);
+    if (typeof p.gridRow !== "number" || typeof p.gridCol !== "number" ||
+        typeof p.latitude !== "number" || typeof p.longitude !== "number" ||
+        !Number.isFinite(p.latitude) || !Number.isFinite(p.longitude)) throw new Error("Invalid rank point.");
+    const coords = { gridRow: p.gridRow, gridCol: p.gridCol, latitude: p.latitude, longitude: p.longitude };
+    if (p.status === "ranked" && typeof p.rank === "number") return { ...coords, status: p.status, rank: p.rank };
+    if ((p.status === "pending" || p.status === "not_found" || p.status === "error") && p.rank === null) {
+      return { ...coords, status: p.status, rank: null };
+    }
+    throw new Error("Invalid rank observation.");
+  });
+  return { ...scan, points };
+}
+
+async function request(url: string, signal: AbortSignal, body?: Record<string, unknown>) {
+  const response = await fetch(url, {
+    method: body ? "POST" : "GET",
+    ...(body ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+    credentials: "same-origin",
+    cache: "no-store",
+    signal,
+  });
+  const data: unknown = await response.json();
+  const result = record(data);
+  if (!response.ok) throw new RequestError(typeof result.error === "string" && result.error.length <= 240
+    ? result.error : "Ranking request failed. Try again.");
+  return result;
+}
+
+export function GmbRankTracker({ locationName }: { locationName: string }) {
+  const [keywords, setKeywords] = useState<Keyword[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [selected, setSelected] = useState("");
+  const [scans, setScans] = useState<Scan[]>([]);
+  const [detail, setDetail] = useState<Detail | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [term, setTerm] = useState("");
+  const [latitude, setLatitude] = useState("");
+  const [longitude, setLongitude] = useState("");
+  const [gridSize, setGridSize] = useState<GmbRankGridSize>(3);
+  const [spacing, setSpacing] = useState("1000");
+  const [country, setCountry] = useState("IN");
+  const [language, setLanguage] = useState("en");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const inflight = useRef<AbortController | null>(null);
+  const retry = useRef<{ keywordId: string; requestKey: string } | null>(null);
+
+  useEffect(() => () => inflight.current?.abort(), []);
+
+  async function run(task: (signal: AbortSignal) => Promise<void>) {
+    if (inflight.current) return;
+    const controller = new AbortController();
+    inflight.current = controller;
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      await task(controller.signal);
+    } catch (failure) {
+      if (controller.signal.aborted) return;
+      if (failure instanceof RequestError) setError(failure.message);
+      else {
+        Sentry.captureException(new Error("Local rank tracker request failed."));
+        setError("Unable to load ranking data. Try again.");
+      }
+    } finally {
+      if (inflight.current === controller) {
+        inflight.current = null;
+        if (!controller.signal.aborted) setBusy(false);
+      }
+    }
+  }
+
+  function resultsUrl(keywordId: string, scanId?: string) {
+    return "/api/gmb/rank/results?" + new URLSearchParams({
+      locationName, keywordId, ...(scanId ? { scanId } : {}),
+    }).toString();
+  }
+
+  async function loadKeywords(signal: AbortSignal) {
+    const data = await request("/api/gmb/rank/keywords", signal, { action: "list", locationName });
+    if (!Array.isArray(data.keywords) || data.keywords.length > 50) throw new Error("Invalid keyword list.");
+    setKeywords(data.keywords.map(keywordRow));
+    setLoaded(true);
+  }
+
+  async function loadScans(keywordId: string, signal: AbortSignal) {
+    const data = await request(resultsUrl(keywordId), signal);
+    if (!Array.isArray(data.scans) || data.scans.length > 20 || typeof data.hasMore !== "boolean") {
+      throw new Error("Invalid scan list.");
+    }
+    setScans(data.scans.map(scanRow));
+    setHasMore(data.hasMore);
+  }
+
+  async function loadDetail(keywordId: string, scanId: string, signal: AbortSignal) {
+    const data = await request(resultsUrl(keywordId, scanId), signal);
+    const scan = detailRow(data.scan);
+    if (scan.id !== scanId) throw new Error("Unexpected scan.");
+    setDetail(scan);
+  }
+
+  function createKeyword(event: FormEvent) {
+    event.preventDefault();
+    const centerLat = Number(latitude);
+    const centerLng = Number(longitude);
+    const spacingM = Number(spacing);
+    if (!term.trim() || !latitude.trim() || !longitude.trim() ||
+        !Number.isFinite(centerLat) || Math.abs(centerLat) > 85 ||
+        !Number.isFinite(centerLng) || Math.abs(centerLng) > 180 ||
+        !Number.isInteger(spacingM) || spacingM < 100 || spacingM > 5000 ||
+        !/^[A-Z]{2}$/.test(country) || !/^[a-z]{2,3}(-[A-Z]{2})?$/.test(language)) {
+      setError("Enter a valid keyword, coordinates, spacing, country and language.");
+      return;
+    }
+    void run(async (signal) => {
+      const data = await request("/api/gmb/rank/keywords", signal, {
+        action: "create", locationName, keyword: term.trim(), centerLat, centerLng, gridSize, spacingM,
+        countryCode: country, languageCode: language,
+      });
+      const keyword = keywordRow(data.keyword);
+      setKeywords((current) => [keyword, ...current.filter((item) => item.id !== keyword.id)]);
+      setLoaded(true);
+      setSelected(keyword.id);
+      setScans([]);
+      setDetail(null);
+      setTerm("");
+      setMessage("Keyword saved. No ranking requests were sent.");
+      await loadScans(keyword.id, signal);
+    });
+  }
+
+  function queueScan() {
+    if (!selected) return;
+    const keywordId = selected;
+    void run(async (signal) => {
+      const pending = retry.current?.keywordId === keywordId ? retry.current
+        : { keywordId, requestKey: crypto.randomUUID() };
+      retry.current = pending;
+      const data = await request("/api/gmb/rank/scans", signal, {
+        locationName, keywordId, requestKey: pending.requestKey,
+      });
+      if (typeof data.scanId !== "string" || !UUID.test(data.scanId) ||
+          (data.outcome !== "queued" && data.outcome !== "existing" && data.outcome !== "active")) {
+        throw new Error("Invalid scan request.");
+      }
+      retry.current = null;
+      setMessage(data.outcome === "queued" ? "Scan queued. Refresh results to check progress." : "Existing scan found.");
+      await loadScans(keywordId, signal);
+      await loadDetail(keywordId, data.scanId, signal);
+    });
+  }
+
+  const keyword = keywords.find((item) => item.id === selected);
+  const activeScan = scans.some((scan) => scan.status === "queued" || scan.status === "running");
+
+  return (
+    <section className="min-w-0 space-y-4 rounded-xl border bg-card p-3 sm:p-6" aria-label="Local rank tracker" aria-busy={busy}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-semibold">Local rank tracker</h2>
+          <p className="mt-1 text-sm text-muted-foreground">Track search positions across an area and compare saved scans.</p>
+        </div>
+        <button type="button" className={button} disabled={busy} onClick={() => void run(loadKeywords)}>
+          {loaded ? "Refresh keywords" : "Load keywords"}
+        </button>
+      </div>
+      <form onSubmit={createKeyword} className="space-y-3 rounded-lg border p-3 sm:p-4">
+        <h3 className="font-medium">Add a search keyword</h3>
+        <label className="block text-sm">Keyword
+          <input className={control} value={term} onChange={(e) => setTerm(e.target.value)} maxLength={180} required disabled={busy} placeholder="e.g. dentist near me" />
+        </label>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="text-sm">Center latitude
+            <input className={control} type="number" step="any" min="-85" max="85" required value={latitude} onChange={(e) => setLatitude(e.target.value)} disabled={busy} />
+          </label>
+          <label className="text-sm">Center longitude
+            <input className={control} type="number" step="any" min="-180" max="180" required value={longitude} onChange={(e) => setLongitude(e.target.value)} disabled={busy} />
+          </label>
+          <label className="text-sm">Grid size
+            <select className={control} value={gridSize} onChange={(e) => setGridSize(Number(e.target.value) as GmbRankGridSize)} disabled={busy}>
+              <option value={3}>3 × 3 (9 points)</option><option value={5}>5 × 5 (25 points)</option><option value={7}>7 × 7 (49 points)</option>
+            </select>
+          </label>
+          <label className="text-sm">Point spacing (metres)
+            <input className={control} type="number" min="100" max="5000" step="1" required value={spacing} onChange={(e) => setSpacing(e.target.value)} disabled={busy} />
+          </label>
+          <label className="text-sm">Country code
+            <input className={control} maxLength={2} pattern="[A-Z]{2}" required value={country} onChange={(e) => setCountry(e.target.value.toUpperCase())} disabled={busy} />
+          </label>
+          <label className="text-sm">Language code
+            <input className={control} maxLength={6} required value={language} onChange={(e) => setLanguage(e.target.value)} disabled={busy} />
+          </label>
+        </div>
+        <p className="text-xs text-muted-foreground">Enter the coordinates of your business or target area. Saving a keyword does not use your scan quota.</p>
+        <button className={primary} type="submit" disabled={busy}>Save keyword</button>
+      </form>
+      {loaded && keywords.length === 0 && <p className="text-sm text-muted-foreground">No saved keywords yet.</p>}
+      {keywords.length > 0 && (
+        <div className="space-y-3 rounded-lg border p-3 sm:p-4">
+          <label className="block text-sm">Saved keyword
+            <select className={control} value={selected} disabled={busy} onChange={(e) => {
+              const id = e.target.value;
+              setSelected(id); setScans([]); setDetail(null); setHasMore(false);
+              if (id) void run((signal) => loadScans(id, signal));
+            }}>
+              <option value="">Choose a keyword</option>
+              {keywords.map((item) => <option key={item.id} value={item.id}>{item.keyword}</option>)}
+            </select>
+          </label>
+          {keyword && <>
+            <p className="text-sm text-muted-foreground">Each new scan reserves {keyword.gridSize ** 2} search requests. No scan runs automatically.</p>
+            <div className="flex flex-wrap gap-2">
+              <button className={primary} type="button" disabled={busy || activeScan} onClick={queueScan}>Run {keyword.gridSize ** 2}-point scan</button>
+              <button className={button} type="button" disabled={busy} onClick={() => void run(async (signal) => {
+                await loadScans(keyword.id, signal);
+                if (detail) await loadDetail(keyword.id, detail.id, signal);
+              })}>Refresh results</button>
+            </div>
+            {scans.length > 0 ? <div className="space-y-2">
+              <h3 className="font-medium">Saved scans</h3>
+              {scans.map((scan) => (
+                <button type="button" key={scan.id} disabled={busy} className="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border p-3 text-left text-sm hover:bg-muted disabled:opacity-60"
+                  onClick={() => void run((signal) => loadDetail(keyword.id, scan.id, signal))}>
+                  <span>{new Date(scan.requestedAt).toLocaleString()}</span><span className="capitalize">{scan.status}</span>
+                </button>
+              ))}
+              {hasMore && <p className="text-xs text-muted-foreground">Showing the 20 latest scans.</p>}
+            </div> : <p className="text-sm text-muted-foreground">No scans saved for this keyword.</p>}
+          </>}
+        </div>
+      )}
+      {error && <p role="alert" className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">{error}</p>}
+      {message && <p role="status" className="rounded-md bg-muted p-3 text-sm">{message}</p>}
+      {busy && <p role="status" className="text-sm text-muted-foreground">Loading…</p>}
+      {detail && <GmbRankHeatmap scan={detail} />}
+    </section>
+  );
+}

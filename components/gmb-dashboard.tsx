@@ -15,6 +15,7 @@ import { validatedGoogleReviewUri } from "@/lib/gmb/review-link";
 import { GmbPerformance } from "@/components/gmb-performance";
 import { GmbPerformanceReport } from "@/components/gmb-performance-report";
 import { GmbLocationDirectory } from "@/components/gmb-location-directory";
+import { GmbRankTracker } from "@/components/gmb-rank-tracker";
 import { GmbActionChecklist, parseGmbActionPlan } from "@/components/gmb-action-checklist";
 import type { GmbActionPlan } from "@/lib/gmb/action-plan";
 import type { GmbAuditCheck, GmbAuditResult, GmbCheckStatus, GmbSeverity } from "@/lib/gmb/audit";
@@ -49,6 +50,7 @@ interface GmbDashboardProps {
   postDeleteEnabled?: boolean;
   postRepublishEnabled?: boolean;
   onboardingEnabled?: boolean;
+  rankEnabled?: boolean;
 }
 
 const buttonClass = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground transition hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
@@ -501,7 +503,7 @@ function Score({ audit }: { audit: GmbAuditResult }) {
   );
 }
 
-export function GmbDashboard({ enabled, connectionStatus, callbackStatus, performanceEnabled = false, replyPublishEnabled = false, postScheduleEnabled = false, postDeleteEnabled = false, postRepublishEnabled = false, onboardingEnabled = false }: GmbDashboardProps) {
+export function GmbDashboard({ enabled, connectionStatus, callbackStatus, performanceEnabled = false, replyPublishEnabled = false, postScheduleEnabled = false, postDeleteEnabled = false, postRepublishEnabled = false, onboardingEnabled = false, rankEnabled = false }: GmbDashboardProps) {
   const router = useRouter();
   const accountId = useId();
   const locationId = useId();
@@ -1055,6 +1057,9 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, perfor
                 onBusyChange={onPerformanceBusyChange}
                 onConnectionChanged={onPerformanceConnectionChanged}
               />
+            )}
+            {rankEnabled && selectedLocation && LOCATION.test(locationName) && (
+              <GmbRankTracker key={"rank:" + accountName + "/" + locationName} locationName={locationName} />
             )}
             {onboardingEnabled && selectedLocation && <GmbVerifyProfile key={"verify:" + accountName + "/" + locationName} accountName={accountName} locationName={locationName} locationTitle={selectedLocation.title || "Selected business"} />}
             {postScheduleEnabled && selectedLocation && ACCOUNT.test(accountName) && LOCATION.test(locationName) && (
