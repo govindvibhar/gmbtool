@@ -25,6 +25,7 @@ export function AuthForm({ mode, error, message }: Props) {
         <h1 className="text-3xl font-semibold tracking-tight">{isLogin ? "Welcome back" : "Create your account"}</h1>
         <p className="mt-2 text-sm leading-6 text-muted-foreground">{isLogin ? "Sign in to your RankPulse workspace." : "Start improving your search visibility."}</p>
         {errorText && <p role="alert" className="mt-5 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{errorText}</p>}
+        {message === "password-updated" && <p role="status" className="mt-5 rounded-lg border bg-muted p-3 text-sm">Password updated. Sign in with your new password.</p>}
         {message === "check-email" && <p role="status" className="mt-5 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900">Check your inbox for your confirmation email before signing in.</p>}
         <form action={loginWithGoogle} className="mt-6">
           <button type="submit" className="flex min-h-11 w-full items-center justify-center gap-2 rounded-lg border bg-background px-4 font-medium hover:bg-muted">Continue with Google</button>
@@ -39,6 +40,7 @@ export function AuthForm({ mode, error, message }: Props) {
             <label htmlFor="password" className="text-sm font-medium">Password</label>
             <input id="password" name="password" type="password" autoComplete={isLogin ? "current-password" : "new-password"} minLength={8} maxLength={128} required className="h-11 w-full rounded-lg border bg-background px-3 outline-none focus:ring-2 focus:ring-primary" />
           </div>
+          {isLogin && <Link href="/forgot-password" className="block text-right text-sm font-medium text-primary hover:underline">Forgot password?</Link>}
           <button type="submit" className="flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-primary px-4 font-semibold text-primary-foreground hover:opacity-90">{isLogin ? "Sign in" : "Create account"}<ArrowRight className="size-4" aria-hidden="true" /></button>
         </form>
         <p className="mt-5 text-center text-sm text-muted-foreground">{isLogin ? "New to RankPulse?" : "Already registered?"} <Link className="font-medium text-primary hover:underline" href={isLogin ? "/signup" : "/login"}>{isLogin ? "Create account" : "Sign in"}</Link></p>

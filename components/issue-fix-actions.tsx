@@ -1,5 +1,7 @@
 "use client";
 
+import { isAiProvider, isAiProviderModel } from "@/lib/ai/models";
+
 import * as Sentry from "@sentry/nextjs";
 import { Check, Copy, LoaderCircle, Sparkles } from "lucide-react";
 import { useRouter } from "next/navigation";
@@ -15,6 +17,7 @@ interface IssueFixActionsProps {
 }
 
 type FixDraft = {
+  source: "gemini" | "groq" | "template";
   instructions: string;
   draft: string;
   verification: string;
@@ -23,11 +26,12 @@ type FixDraft = {
 function parseDraft(value: unknown): FixDraft | null {
   if (!value || typeof value !== "object") return null;
   const result = value as Record<string, unknown>;
-  if (result.status !== "completed" || result.source !== "gemini" || result.requiresReview !== true) return null;
+  if (result.status !== "completed" || result.requiresReview !== true ||
+      (result.source !== "template" && !(isAiProvider(result.source) && isAiProviderModel(result.source, result.model)))) return null;
   const valid = (item: unknown, max: number): item is string =>
     typeof item === "string" && Boolean(item.trim()) && item.length <= max && !/[<>]/.test(item);
   if (!valid(result.instructions, 800) || !valid(result.draft, 1500) || !valid(result.verification, 500)) return null;
-  return { instructions: result.instructions, draft: result.draft, verification: result.verification };
+  return { source: result.source, instructions: result.instructions, draft: result.draft, verification: result.verification };
 }
 
 const buttonClass = "inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-50";
@@ -138,14 +142,14 @@ export function IssueFixActions({ auditId, source, type, url, recommendation, en
         {enabled && !draft && (
           <button type="button" onClick={generate} disabled={pending} aria-busy={pending} aria-describedby={error ? errorId : undefined} className={`${buttonClass} border-primary bg-primary text-primary-foreground hover:opacity-90`}>
             {pending ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <Sparkles className="size-4" aria-hidden="true" />}
-            {pending ? "Generating…" : "Generate AI fix"}
+            {pending ? "Generating…" : "Generate fix draft"}
           </button>
         )}
       </div>
       {error && <p id={errorId} role="alert" className="break-words text-xs text-destructive">{error}</p>}
       {draft && (
-        <section className="space-y-3 rounded-lg border bg-background p-3 sm:p-4" aria-label="AI-generated fix draft">
-          <h4 className="flex items-center gap-2 text-sm font-semibold"><Sparkles className="size-4 text-primary" aria-hidden="true" /> AI fix draft</h4>
+        <section className="space-y-3 rounded-lg border bg-background p-3 sm:p-4" aria-label="Fix draft">
+          <h4 className="flex items-center gap-2 text-sm font-semibold"><Sparkles className="size-4 text-primary" aria-hidden="true" /> {draft.source === "template" ? "Standard fix template" : `AI fix draft · ${draft.source}`}</h4>
           <p className="whitespace-pre-wrap break-words text-sm">{draft.instructions}</p>
           <div>
             <label htmlFor={draftId} className="text-xs font-semibold text-muted-foreground">Copy-ready template</label>
