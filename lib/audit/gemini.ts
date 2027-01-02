@@ -1,5 +1,6 @@
 import "server-only";
-import * as Sentry from "@sentry/nextjs";
+import { generateStructured } from "../ai/structured";
+import type { AiProvider } from "../ai/models";
 import type { CrawlResult } from "../crawler/crawl";
 import type { AnswerReadinessAudit } from "./answer-readiness";
 import type { IssueSeverity, SeoAudit } from "./seo";
@@ -12,14 +13,12 @@ export interface GeminiIssue {
 }
 
 export type GeminiAudit =
-  | { status: "completed"; model: string; score: number; issues: GeminiIssue[] }
-  | { status: "skipped"; reason: "disabled" | "not_configured" | "no_pages" }
+  | { status: "completed"; source: AiProvider; model: string; score: number; issues: GeminiIssue[] }
+  | { status: "skipped"; reason: "disabled" | "not_configured" | "no_pages" | "subscription_required" }
   | { status: "failed"; reason: "timeout" | "rate_limit" | "provider_error" | "invalid_response" };
 
-const DEFAULT_MODEL = "gemini-3.1-flash-lite";
 const MAX_RESPONSE_BYTES = 128 * 1024;
 const MAX_ISSUES = 20;
-const TIMEOUT_MS = 12000;
 const severities = new Set<string>(["critical", "high", "medium", "low"]);
 
 const responseSchema = {
@@ -67,7 +66,7 @@ function buildInput(crawl: CrawlResult, seo: SeoAudit, readiness: AnswerReadines
   const seen = new Set<string>();
   const input = [];
   for (const page of crawl.pages) {
-    if (!page.data || seen.has(page.data.url) || input.length >= 10) continue;
+    if (!page.data || ("rendering" in page && page.rendering === "partial") || seen.has(page.data.url) || input.length >= 10) continue;
     const data = page.data;
     seen.add(data.url);
     const pageId: number = input.length + 1;
@@ -100,46 +99,8 @@ function buildInput(crawl: CrawlResult, seo: SeoAudit, readiness: AnswerReadines
   return { pages, input };
 }
 
-async function readBoundedJson(response: Response): Promise<unknown> {
-  const length = Number(response.headers.get("content-length"));
-  if (length > MAX_RESPONSE_BYTES || !response.body) {
-    await response.body?.cancel();
-    throw new Error("Invalid Gemini response size");
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  let bytes = 0;
-  let text = "";
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > MAX_RESPONSE_BYTES) {
-        await reader.cancel();
-        throw new Error("Gemini response exceeded limit");
-      }
-      text += decoder.decode(value, { stream: true });
-    }
-    text += decoder.decode();
-    return JSON.parse(text) as unknown;
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 function parseResponse(value: unknown, pages: Map<number, { url: string; types: Set<string> }>) {
-  const root = object(value);
-  if (!root || !Array.isArray(root.candidates) || root.candidates.length !== 1) return null;
-  const candidate = object(root.candidates[0]);
-  const content = object(candidate?.content);
-  if (candidate?.finishReason !== "STOP" || !Array.isArray(content?.parts)) return null;
-
-  const text = content.parts.map(object)
-    .filter((part) => part?.thought !== true && typeof part?.text === "string")
-    .map((part) => part?.text).join("");
-  if (!text || text.length > MAX_RESPONSE_BYTES) return null;
-  const parsed = object(JSON.parse(text) as unknown);
+  const parsed = object(value);
   if (!parsed || typeof parsed.score !== "number" || !Number.isInteger(parsed.score) ||
       parsed.score < 0 || parsed.score > 100 || !Array.isArray(parsed.issues) ||
       parsed.issues.length > MAX_ISSUES) return null;
@@ -173,59 +134,17 @@ export async function auditWithGemini(
   crawl: CrawlResult,
   seo: SeoAudit,
   readiness: AnswerReadinessAudit,
+  entitled = false,
 ): Promise<GeminiAudit> {
-  if (process.env.GEMINI_ENABLED !== "true") return { status: "skipped", reason: "disabled" };
-  const key = process.env.GEMINI_API_KEY?.trim();
-  const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_MODEL;
-  if (!key || model !== DEFAULT_MODEL) return { status: "skipped", reason: "not_configured" };
-
-  const timeout = AbortSignal.timeout(TIMEOUT_MS);
-  try {
-    const { pages, input } = buildInput(crawl, seo, readiness);
-    if (!pages.size) return { status: "skipped", reason: "no_pages" };
-
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemInstruction }] },
-          contents: [{ role: "user", parts: [{ text: JSON.stringify({ pages: input }) }] }],
-          generationConfig: {
-            candidateCount: 1,
-            temperature: 0.2,
-            maxOutputTokens: 2048,
-            thinkingConfig: { thinkingLevel: "MINIMAL" },
-            responseMimeType: "application/json",
-            responseJsonSchema: responseSchema,
-          },
-        }),
-        signal: timeout,
-        cache: "no-store",
-        redirect: "error",
-      },
-    );
-
-    if (!response.ok) {
-      await response.body?.cancel();
-      if (response.status === 429) return { status: "failed", reason: "rate_limit" };
-      Sentry.captureException(new Error(`Gemini SEO audit HTTP ${response.status}`));
-      return { status: "failed", reason: "provider_error" };
-    }
-
-    try {
-      const result = parseResponse(await readBoundedJson(response), pages);
-      if (!result) throw new Error("Invalid structured audit");
-      return { status: "completed", model, ...result };
-    } catch {
-      if (timeout.aborted) return { status: "failed", reason: "timeout" };
-      Sentry.captureException(new Error("Gemini SEO audit returned invalid structured data"));
-      return { status: "failed", reason: "invalid_response" };
-    }
-  } catch {
-    if (timeout.aborted) return { status: "failed", reason: "timeout" };
-    Sentry.captureException(new Error("Gemini SEO audit request failed"));
-    return { status: "failed", reason: "provider_error" };
-  }
+  if (!entitled) return { status: "skipped", reason: "subscription_required" };
+  const { pages, input } = buildInput(crawl, seo, readiness);
+  if (!pages.size) return { status: "skipped", reason: "no_pages" };
+  const result = await generateStructured({
+    entitled, instruction: systemInstruction, input: { pages: input },
+    schema: responseSchema, maxTokens: 2048, maxBytes: MAX_RESPONSE_BYTES,
+    validate: value => parseResponse(value, pages),
+  });
+  if (result.status === "completed") return { status: "completed", source: result.source, model: result.model, ...result.value };
+  if (result.reason === "disabled" || result.reason === "not_configured") return { status: "skipped", reason: result.reason };
+  return { status: "failed", reason: result.reason };
 }

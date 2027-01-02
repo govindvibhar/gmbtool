@@ -1,9 +1,8 @@
 import "server-only";
-import * as Sentry from "@sentry/nextjs";
+import { generateStructured } from "../ai/structured";
+import type { AiProvider } from "../ai/models";
 import { createGmbPostFixDraft, type GmbPostFixDraft, type GmbPostFixIssueId, type GmbPostFixLanguage, type GmbPostFixTopic } from "./post-fix";
 
-const MODEL = "gemini-3.1-flash-lite";
-const TIMEOUT_MS = 12000;
 const MAX_RESPONSE_BYTES = 32 * 1024;
 const MAX_DRAFT_CHARS = 1500;
 const allowedIssues = [
@@ -23,7 +22,7 @@ export interface GmbPostRewritePreferences {
 type BaseDraft = Omit<GmbPostFixDraft, "source">;
 
 export type GmbPostRewriteDraft =
-  | (BaseDraft & { source: "gemini"; model: typeof MODEL })
+  | (BaseDraft & { source: AiProvider; model: string })
   | (GmbPostFixDraft & { reason: GmbPostRewriteFallback });
 
 const instruction = [
@@ -64,16 +63,7 @@ function placeholders(text: string): string[] {
 }
 
 function parseDraft(value: unknown, template: GmbPostFixDraft): string | null {
-  const root = record(value);
-  if (!Array.isArray(root?.candidates) || root.candidates.length !== 1) return null;
-  const candidate = record(root.candidates[0]);
-  const content = record(candidate?.content);
-  if (candidate?.finishReason !== "STOP" || !Array.isArray(content?.parts)) return null;
-  const raw = content.parts.map(record)
-    .filter((part) => part?.thought !== true && typeof part?.text === "string")
-    .map((part) => part?.text).join("");
-  if (!raw || raw.length > 8192) return null;
-  const result = record(JSON.parse(raw) as unknown);
+  const result = record(value);
   if (!result || Object.keys(result).length !== 1 || typeof result.draft !== "string") return null;
 
   const draft = result.draft.trim();
@@ -89,97 +79,14 @@ function parseDraft(value: unknown, template: GmbPostFixDraft): string | null {
   return draft;
 }
 
-async function boundedJson(response: Response): Promise<unknown> {
-  if (Number(response.headers.get("content-length")) > MAX_RESPONSE_BYTES || !response.body) {
-    await response.body?.cancel();
-    throw new Error("GBP rewrite response size invalid.");
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  let bytes = 0;
-  let text = "";
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > MAX_RESPONSE_BYTES) {
-        await reader.cancel();
-        throw new Error("GBP rewrite response too large.");
-      }
-      text += decoder.decode(value, { stream: true });
-    }
-    return JSON.parse(text + decoder.decode()) as unknown;
-  } finally {
-    reader.releaseLock();
-  }
-}
-
-export async function generateGmbPostRewrite(value: unknown): Promise<GmbPostRewriteDraft> {
+export async function generateGmbPostRewrite(value: unknown, entitled = false): Promise<GmbPostRewriteDraft> {
   const preferences = parseGmbPostRewritePreferences(value);
   const template = createGmbPostFixDraft(preferences.topic, preferences.language);
-  if (process.env.GMB_ENABLED !== "true" || process.env.GEMINI_ENABLED !== "true") {
-    return fallback(template, "disabled");
-  }
-  const key = process.env.GEMINI_API_KEY?.trim();
-  const model = process.env.GEMINI_MODEL?.trim() || MODEL;
-  if (!key || model !== MODEL) return fallback(template, "not_configured");
-
-  return Sentry.withScope(async (scope) => {
-    scope.addEventProcessor((event) => {
-      delete event.request;
-      delete event.breadcrumbs;
-      delete event.extra;
-      delete event.user;
-      return event;
-    });
-    const signal = AbortSignal.timeout(TIMEOUT_MS);
-    try {
-      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: instruction }] },
-          contents: [{ role: "user", parts: [{ text: JSON.stringify({ ...preferences, template: template.draft }) }] }],
-          generationConfig: {
-            candidateCount: 1,
-            temperature: 0.2,
-            maxOutputTokens: 1200,
-            thinkingConfig: { thinkingLevel: "MINIMAL" },
-            responseMimeType: "application/json",
-            responseJsonSchema: {
-              type: "object",
-              properties: { draft: { type: "string" } },
-              required: ["draft"],
-            },
-          },
-        }),
-        signal,
-        cache: "no-store",
-        redirect: "error",
-      });
-      if (!response.ok) {
-        await response.body?.cancel();
-        if (response.status === 429) return fallback(template, "rate_limit");
-        Sentry.captureException(new Error("GBP rewrite provider request failed."));
-        return fallback(template, "provider_error");
-      }
-      try {
-        const draft = parseDraft(await boundedJson(response), template);
-        if (!draft) throw new Error("Invalid GBP rewrite template.");
-        return {
-          language: template.language, topic: template.topic, draft, verification: template.verification,
-          requiresReview: true, source: "gemini", model: MODEL,
-        };
-      } catch {
-        if (signal.aborted) return fallback(template, "timeout");
-        Sentry.captureException(new Error("GBP rewrite provider response invalid."));
-        return fallback(template, "invalid_response");
-      }
-    } catch {
-      if (signal.aborted) return fallback(template, "timeout");
-      Sentry.captureException(new Error("GBP rewrite template generation failed."));
-      return fallback(template, "provider_error");
-    }
+  if (!entitled || process.env.GMB_ENABLED !== "true") return fallback(template, "disabled");
+  const result = await generateStructured({
+    entitled, instruction, input: { ...preferences, template: template.draft }, schema: { type: "object", properties: { draft: { type: "string" } }, required: ["draft"] }, maxTokens: 1200, maxBytes: MAX_RESPONSE_BYTES,
+    validate: value => parseDraft(value, template),
   });
+  if (result.status === "completed") return { language: template.language, topic: template.topic, draft: result.value, verification: template.verification, requiresReview: true, source: result.source, model: result.model };
+  return fallback(template, result.reason);
 }

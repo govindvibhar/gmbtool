@@ -8,7 +8,8 @@ RUN npm ci --no-audit --no-fund
 COPY app ./app
 COPY components ./components
 COPY lib ./lib
-COPY proxy.ts next.config.ts postcss.config.mjs tsconfig.json ./
+COPY proxy.ts next.config.ts postcss.config.mjs tsconfig.json instrumentation.ts instrumentation-client.ts sentry.server.config.ts ./
+COPY scripts/crawler-smoke.ts scripts/crawler-js-test.mjs scripts/gmb-competitor-test.mjs ./scripts/
 
 ARG NEXT_PUBLIC_SUPABASE_URL
 ARG NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
@@ -24,6 +25,9 @@ ENV NEXT_PUBLIC_POSTHOG_KEY=${NEXT_PUBLIC_POSTHOG_KEY}
 ENV NEXT_PUBLIC_POSTHOG_HOST=${NEXT_PUBLIC_POSTHOG_HOST}
 
 RUN npm run build
+
+FROM build AS smoke-build
+RUN npx tsc --outDir /app/smoke --module commonjs --moduleResolution node --target es2022 --esModuleInterop --skipLibCheck --strict scripts/crawler-smoke.ts
 
 FROM node:22-bookworm-slim AS runtime
 WORKDIR /app
@@ -42,3 +46,12 @@ RUN node node_modules/playwright/cli.js install --with-deps --only-shell chromiu
 USER node
 EXPOSE 3000
 CMD ["node", "server.js"]
+
+FROM runtime AS smoke
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=smoke-build /app/smoke ./smoke
+COPY --from=build /app/lib ./lib
+COPY --from=build /app/scripts/crawler-js-test.mjs /app/scripts/gmb-competitor-test.mjs ./scripts/
+CMD ["sh", "-c", "node --test scripts/gmb-competitor-test.mjs && node scripts/crawler-js-test.mjs --browser && node smoke/scripts/crawler-smoke.js"]
+
+FROM runtime AS production

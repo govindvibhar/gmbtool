@@ -1,5 +1,7 @@
 "use client";
 
+import { isAiProvider, isAiProviderModel, type AiProvider } from "@/lib/ai/models";
+
 import * as Sentry from "@sentry/nextjs";
 import { Copy, ExternalLink, FileText, LoaderCircle, RefreshCw, Send, Sparkles, Trash2 } from "lucide-react";
 import { useRouter } from "next/navigation";
@@ -25,7 +27,7 @@ type Props = {
 type Filter = "all" | "unknown" | GmbPostState;
 type PostsPage = GmbPostPage & { fetchedAt: string };
 type RewriteIssue = GmbPostRewritePreferences["issues"][number];
-type RewriteResult = { source: "gemini"; draft: string } | { source: "local_template"; reason: GmbPostRewriteFallback };
+type RewriteResult = { source: AiProvider; draft: string } | { source: "local_template"; reason: GmbPostRewriteFallback };
 const fallbackReasons = new Set<string>(["disabled", "not_configured", "rate_limit", "timeout", "provider_error", "invalid_response"]);
 
 const ACCOUNT = /^accounts\/[0-9]{1,100}$/;
@@ -161,10 +163,10 @@ function parseRewrite(data: unknown, preferences: GmbPostRewritePreferences): Re
   const draft = result.draft.trim();
   const placeholders = (text: string) => (text.match(/\[[^\[\]\r\n]+\]/g) ?? []).sort();
   const outside = draft.replace(/\[[^\[\]\r\n]+\]/g, "");
-  if (result.source !== "gemini" || result.model !== "gemini-3.1-flash-lite" || !outside.trim() ||
+  if (!isAiProvider(result.source) || !isAiProviderModel(result.source, result.model) || !outside.trim() ||
       JSON.stringify(placeholders(draft)) !== JSON.stringify(placeholders(template)) || /[\[\]]/.test(outside) ||
       /[<>@{}`*#\x00-\x09\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]|(?:https?:\/\/|www\.|mailto:|javascript:|data:)|\p{N}/iu.test(draft)) throw new Error("Invalid AI rewrite template.");
-  return { source: "gemini", draft };
+  return { source: result.source, draft };
 }
 
 function PostFixEditor({ post, locationTitle, busy, rewriting, republishing, republishEnabled, onClose, onRewrite, onRepublish }: {
@@ -187,7 +189,7 @@ function PostFixEditor({ post, locationTitle, busy, rewriting, republishing, rep
   const [copyStatus, setCopyStatus] = useState<"copied" | "failed" | null>(null);
   const [selectedIssues, setSelectedIssues] = useState<RewriteIssue[]>([]);
   const [aiResult, setAiResult] = useState<RewriteResult | null>(null);
-  const [draftSource, setDraftSource] = useState<"local_template" | "gemini">("local_template");
+  const [draftSource, setDraftSource] = useState<"local_template" | AiProvider>("local_template");
   const assessment = assessRejectedGmbPost(post);
   const verification = topic ? createGmbPostFixDraft(topic, language).verification : [];
   const complete = Boolean(draft.trim()) && draft.trim().length <= 1500 &&
@@ -214,9 +216,9 @@ function PostFixEditor({ post, locationTitle, busy, rewriting, republishing, rep
   }
 
   function useAi() {
-    if (busy || aiResult?.source !== "gemini") return;
+    if (busy || !aiResult || aiResult.source === "local_template") return;
     setDraft(aiResult.draft);
-    setDraftSource("gemini");
+    setDraftSource(aiResult.source);
     setAiResult(null);
     setVerified(false);
     setPublishApproved(false);
@@ -268,8 +270,8 @@ function PostFixEditor({ post, locationTitle, busy, rewriting, republishing, rep
           <p className="text-xs text-muted-foreground">Selected categories: {selectedIssues.length}. Generate a separate generic AI template without replacing your current draft.</p>
           <button type="button" className={secondaryClass} disabled={busy} onClick={generateAi}>{rewriting ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <Sparkles className="size-4 text-primary" aria-hidden="true" />}{rewriting ? "Generating template…" : "Rewrite with AI"}</button>
           {aiResult?.source === "local_template" && <p role="status" className="text-sm text-muted-foreground">AI is unavailable or returned an invalid template. Your current draft is unchanged; the local editor still works.</p>}
-          {aiResult?.source === "gemini" && <div className="space-y-2">
-            <p className="text-sm font-medium">AI template preview</p>
+          {aiResult && aiResult.source !== "local_template" && <div className="space-y-2">
+            <p className="text-sm font-medium">AI template preview · {aiResult.source}</p>
             <p className="whitespace-pre-wrap break-words rounded-lg bg-muted p-3 text-sm">{aiResult.draft}</p>
             <p className="text-xs text-muted-foreground">Using this template replaces the current draft. Fill the placeholders and review it again before copying or submitting.</p>
             <button type="button" className={buttonClass} disabled={busy} onClick={useAi}>Use AI template</button>
@@ -277,7 +279,7 @@ function PostFixEditor({ post, locationTitle, busy, rewriting, republishing, rep
           </div>}
         </div>
         <div className="space-y-1">
-          <label htmlFor={editorId + "-draft"} className="block text-sm font-medium">Post draft <span className="font-normal text-muted-foreground">({draftSource === "gemini" ? "AI template" : "Local template"})</span></label>
+          <label htmlFor={editorId + "-draft"} className="block text-sm font-medium">Post draft <span className="font-normal text-muted-foreground">({draftSource !== "local_template" ? `AI template · ${draftSource}` : "Local template"})</span></label>
           <textarea id={editorId + "-draft"} value={draft} maxLength={1500} rows={6} disabled={busy}
             className="w-full resize-y rounded-lg border bg-background p-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2"
             onChange={(event) => { setDraft(event.target.value); setVerified(false); setPublishApproved(false); setCopyStatus(null); }} />

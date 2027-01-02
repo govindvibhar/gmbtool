@@ -6,6 +6,8 @@ import { buildGmbActionPlan, type GmbActionPlan, type GmbActionProgress, type Gm
 import { getGmbLocation, GmbApiError } from "@/lib/gmb/client";
 import { encryptGmbRefreshToken, GmbOAuthError, GMB_SCOPE, refreshGmbAccessToken } from "@/lib/gmb/oauth";
 import { createClient } from "@/lib/supabase/server";
+import { persistLeadCampaignDrafts } from "@/lib/marketing/campaigns";
+import { verifiedContactFingerprints } from "@/lib/marketing/contact-identity";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -239,6 +241,7 @@ async function handleAudit(request: Request) {
     const location = await getGmbLocation(tokens.accessToken, locationName);
     const audit = auditGmbLocation(location);
 
+    let auditedProfileId: string | null = null;
     let actionPlan: GmbActionPlan | null = null;
     let actionProgress: GmbActionProgress[] | null = null;
     try {
@@ -253,6 +256,7 @@ async function handleAudit(request: Request) {
       if (registrationError) throw new Error("Action plan profile registration failed.");
       if (profileId === null) return reply({ error: "Your Google connection changed. Try again.", code: "connection_changed" }, 409);
       if (typeof profileId !== "string" || !UUID.test(profileId)) throw new Error("Invalid action plan profile identity.");
+      auditedProfileId = profileId;
 
       const { data: progressRows, error: progressError } = await supabase
         .from("gmb_action_progress")
@@ -287,9 +291,25 @@ async function handleAudit(request: Request) {
 
     if (!current) return reply({ error: "Your Google connection changed. Try again.", code: "connection_changed" }, 409);
 
+    if (auditedProfileId && process.env.LEAD_CAMPAIGN_DRAFTS_ENABLED === "true") {
+      try {
+        const { data: { user: currentUser }, error: contactError } = await supabase.auth.getUser();
+        if (!contactError && currentUser?.id === user.id) {
+          await persistLeadCampaignDrafts(admin, {
+            workspaceId: workspace.id, ownerId: user.id, profileId: auditedProfileId,
+            connectionId: connection.id, connectionVersion, auditedAt, audit,
+            contactFingerprints: verifiedContactFingerprints(currentUser, workspace.id),
+          });
+        }
+      } catch {
+        report("GBP audit campaign contact verification unavailable.");
+      }
+    }
+
     return reply({
       locationName,
       audit,
+      reviewUri: location.metadata.newReviewUri,
       auditedAt,
       actionPlan,
       actionProgress,

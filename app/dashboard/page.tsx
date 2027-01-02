@@ -108,6 +108,7 @@ async function loadDashboard() {
     const crawlerEnabled = process.env.CRAWLER_ENABLED === "true";
     let jobs: AuditJob[] = [];
     let auditHistoryError = false;
+    let latestAudit: AuditJob | null = null;
 
     try {
       const { data: audits, error: auditsError } = await supabase
@@ -120,6 +121,17 @@ async function loadDashboard() {
 
       if (auditsError) throw auditsError;
       jobs = audits ?? [];
+      const { data: latest, error: latestError } = await supabase
+        .from("audit_jobs")
+        .select("id, url, status, started_at, lease_expires_at, finished_at, error, audit:audits!audit_jobs_audit_id_fkey(id, score, aeo_score:data->analysis->readiness->aeoScore, geo_score:data->analysis->readiness->geoScore)")
+        .eq("workspace_id", workspace.id)
+        .eq("status", "completed")
+        .not("audit_id", "is", null)
+        .order("finished_at", { ascending: false })
+        .limit(1)
+        .maybeSingle<AuditJob>();
+      if (latestError) throw latestError;
+      latestAudit = latest;
     } catch {
       Sentry.captureException(new Error("Dashboard audit history could not be loaded."));
       auditHistoryError = true;
@@ -161,9 +173,10 @@ async function loadDashboard() {
       workspace,
       sites: sites ?? [],
       jobs,
-      latestAudit: jobs.find(job => job.status === "completed" && Boolean(job.audit)) ?? null,
+      latestAudit: latestAudit ?? jobs.find(job => job.status === "completed" && Boolean(job.audit)) ?? null,
       crawlerEnabled,
       gmbEnabled,
+      gmbPerformanceEnabled: gmbEnabled && process.env.GMB_PERFORMANCE_ENABLED === "true",
       gmbReplyPublishEnabled: gmbEnabled && gmbStatus === "connected" && process.env.GMB_REPLY_PUBLISH_ENABLED === "true",
       gmbPostScheduleEnabled: gmbEnabled && gmbStatus === "connected" && process.env.GMB_POST_SCHEDULE_ENABLED === "true",
       gmbPostDeleteEnabled: gmbEnabled && gmbStatus === "connected" && process.env.GMB_POST_DELETE_ENABLED === "true",
@@ -197,6 +210,7 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
           <nav aria-label="Workspace navigation" className="flex flex-wrap items-center gap-3 sm:gap-5">
             <Link href="/pricing" className="text-sm font-medium text-primary hover:underline">Pricing</Link>
             <Link href="/settings" className="inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline"><Settings className="size-4" aria-hidden="true" /> Billing settings</Link>
+            <Link href="/settings/marketing" className="text-sm font-medium text-primary hover:underline">Trial &amp; messages</Link>
             <form action={logout}><button type="submit" className="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm font-medium hover:bg-muted"><LogOut className="size-4" aria-hidden="true" /> Sign out</button></form>
           </nav>
         </div>
@@ -218,12 +232,14 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
           </div>
           <div className="mt-6">
             <GmbDashboard
-              key={`${result.workspace.id}:${result.gmbEnabled}:${result.gmbReplyPublishEnabled}:${result.gmbPostScheduleEnabled}:${result.gmbPostDeleteEnabled}:${result.gmbPostRepublishEnabled}:${result.gmbStatus}:${result.gmbConnectedAt ?? ""}`}
-              enabled={result.gmbEnabled}
+              key={`${result.workspace.id}:${result.gmbEnabled}:${result.gmbPerformanceEnabled}:${result.gmbReplyPublishEnabled}:${result.gmbPostScheduleEnabled}:${result.gmbPostDeleteEnabled}:${result.gmbPostRepublishEnabled}:${result.gmbStatus}:${result.gmbConnectedAt ?? ""}`}
+              enabled={result.gmbEnabled} performanceEnabled={result.gmbPerformanceEnabled}
               replyPublishEnabled={result.gmbReplyPublishEnabled}
               postScheduleEnabled={result.gmbPostScheduleEnabled}
               postDeleteEnabled={result.gmbPostDeleteEnabled}
               postRepublishEnabled={result.gmbPostRepublishEnabled}
+              onboardingEnabled={result.gmbEnabled && process.env.GMB_ONBOARDING_ENABLED === "true"}
+              rankEnabled={result.gmbEnabled && process.env.GMB_RANK_ENABLED === "true"}
               connectionStatus={result.gmbStatus}
               callbackStatus={gmbCallbackStatus}
             />

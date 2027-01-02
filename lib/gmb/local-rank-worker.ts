@@ -7,6 +7,7 @@ import {
   GmbRankProviderError,
   type GmbRankProviderPayload,
 } from "./local-rank-provider";
+import { interpretNormalizedGmbRanking, parseNormalizedGmbRankResults, type GmbNormalizedRankResults } from "./local-rank-parser";
 import { summarizeGmbRankGrid, type GmbRankObservation, type GmbRankGridSize } from "./local-rank-grid";
 
 type Scan = {
@@ -35,11 +36,13 @@ export type GmbRankInterpretation =
   | { status: "ranked"; rank: number }
   | { status: "not_found"; rank: null };
 
+export type GmbRankInterpretedResult = GmbRankInterpretation & { normalizedResults?: GmbNormalizedRankResults };
+
 export type GmbRankInterpreter = (
   response: GmbRankProviderPayload,
   targetPlaceId: string,
   searchDepth: number,
-) => GmbRankInterpretation;
+) => GmbRankInterpretedResult;
 
 export type GmbRankWorkerResult =
   | { status: "disabled" | "not_configured" | "idle" }
@@ -143,6 +146,7 @@ export async function runNextGmbRankScan(interpret: GmbRankInterpreter): Promise
       }
 
       let result: GmbRankInterpretation | { status: "error"; rank: null };
+      let normalizedResults: GmbNormalizedRankResults | null = null;
       try {
         const response = await fetchGmbRankProviderPayload({
           keyword: scan.keyword,
@@ -150,15 +154,26 @@ export async function runNextGmbRankScan(interpret: GmbRankInterpreter): Promise
           countryCode: scan.country_code,
           languageCode: scan.language_code,
         });
-        result = validateInterpretation(interpret(response, scan.target_place_id, scan.search_depth), scan.search_depth);
+        const interpreted = interpret(response, scan.target_place_id, scan.search_depth);
+        result = validateInterpretation(interpreted, scan.search_depth);
+        if (interpreted.normalizedResults !== undefined) {
+          const normalized = parseNormalizedGmbRankResults(interpreted.normalizedResults);
+          const verified = interpretNormalizedGmbRanking(normalized, scan.target_place_id, scan.search_depth);
+          if (verified.status !== result.status || verified.rank !== result.rank) throw new GmbRankProviderError("invalid_response");
+          normalizedResults = {
+            coverage: normalized.coverage,
+            organicResults: normalized.organicResults.slice(0, scan.search_depth),
+          };
+        }
       } catch (error) {
         stopReason = error instanceof GmbRankProviderError ? error.code : "interpretation_failed";
         Sentry.captureException(new Error("Local rank point failed: " + stopReason));
         result = { status: "error", rank: null };
+        normalizedResults = null;
       }
 
       checked(await admin.from("gmb_rank_points")
-        .update({ ...result, checked_at: new Date().toISOString() })
+        .update({ ...result, normalized_results: normalizedResults, checked_at: new Date().toISOString() })
         .eq("scan_id", scan.id).eq("grid_row", point.grid_row).eq("grid_col", point.grid_col)
         .eq("status", "pending").select("scan_id").single());
 

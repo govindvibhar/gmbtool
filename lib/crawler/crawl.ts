@@ -2,7 +2,7 @@ import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { checkServerIdentity } from "node:tls";
 import * as Sentry from "@sentry/nextjs";
-import { chromium, type BrowserContext } from "playwright";
+import { chromium, type Browser, type BrowserContext, type Request } from "playwright";
 import { extractPageData, type CrawlPageData } from "./extract";
 import {
   CrawlUrlError,
@@ -17,8 +17,32 @@ const MAX_REDIRECTS = 3;
 const MAX_HTML_BYTES = 1024 * 1024;
 const MAX_ROBOTS_BYTES = 256 * 1024;
 const CRAWL_TIMEOUT_MS = 90000;
+const MAX_RENDER_REQUESTS = 24;
+const MAX_RENDER_BYTES = 5 * 1024 * 1024;
+const MAX_RENDER_RESOURCE_BYTES = 2 * 1024 * 1024;
+const RENDER_TIMEOUT_MS = 10000;
 
-interface Resource {
+const browserOptions = {
+  headless: true,
+  chromiumSandbox: true,
+  proxy: { server: "http://127.0.0.1:9", bypass: "<-loopback>" },
+  args: [
+    "--host-resolver-rules=MAP * ~NOTFOUND",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--disable-quic",
+  ],
+};
+
+const contextOptions = {
+  serviceWorkers: "block" as const,
+  offline: true,
+  acceptDownloads: false,
+  userAgent: USER_AGENT,
+};
+
+export type Rendering = "static" | "javascript" | "partial";
+
+export interface Resource {
   url: URL;
   status: number;
   headers: IncomingHttpHeaders;
@@ -42,6 +66,8 @@ export interface CrawledPage {
   elapsedMs: number;
   data: CrawlPageData | null;
   error: string | null;
+  rendering?: Rendering;
+  renderingNote?: string;
 }
 
 export interface CrawlResult {
@@ -79,6 +105,7 @@ async function fetchResource(
   url: URL,
   maxBytes: number,
   deadline: number,
+  accept = "text/html,application/xhtml+xml,text/plain;q=0.9",
 ): Promise<Resource> {
   const dnsTimeout = timeLeft(deadline, 5000);
   const addresses = await within(resolvePublicCrawlIPv4(url), dnsTimeout);
@@ -107,7 +134,7 @@ async function fetchResource(
         headers: {
           Host: url.host,
           "User-Agent": USER_AGENT,
-          Accept: "text/html,application/xhtml+xml,text/plain;q=0.9",
+          Accept: accept,
           "Accept-Encoding": "identity",
           Connection: "close",
         },
@@ -274,6 +301,8 @@ async function followRedirects(
   maxBytes: number,
   deadline: number,
   guard?: (url: URL) => Promise<void>,
+  fetcher = fetchResource,
+  accept?: string,
 ): Promise<Resource> {
   let target = start;
   const visited = new Set<string>();
@@ -283,7 +312,7 @@ async function followRedirects(
     visited.add(target.href);
 
     await guard?.(target);
-    const response = await fetchResource(target, maxBytes, deadline);
+    const response = await fetcher(target, maxBytes, deadline, accept);
 
     if (![301,302,303,307,308].includes(response.status)) return response;
     const location = response.headers.location;
@@ -302,7 +331,7 @@ async function followRedirects(
   throw new CrawlUrlError("Redirect limit exceeded.");
 }
 
-function createRobotsGuard(scope: URL, deadline: number) {
+function createRobotsGuard(scope: URL, deadline: number, fetcher = fetchResource) {
   const cache = new Map<string, Promise<(url: URL) => boolean>>();
 
   const load = async (url: URL) => {
@@ -311,6 +340,8 @@ function createRobotsGuard(scope: URL, deadline: number) {
       scope,
       MAX_ROBOTS_BYTES,
       deadline,
+      undefined,
+      fetcher,
     );
 
     if ([404, 410].includes(response.status)) return () => true;
@@ -394,6 +425,165 @@ async function extractResource(
   }
 }
 
+export function shouldRenderJavaScript(data: CrawlPageData, html: string): boolean {
+  const executable = /<script\b(?![^>]*\btype\s*=\s*["']?(?:application\/ld\+json|application\/json|importmap))[^>]*>/i.test(html);
+  const shell = /\bid\s*=\s*["'](?:root|app|__next|__nuxt)["']/i.test(html);
+  return executable && (data.wordCount < 80 || data.h1Count === 0 || (shell && data.wordCount < 150));
+}
+
+export function renderRequestUrl(
+  input: string,
+  scope: URL,
+  method: string,
+  resourceType: string,
+): URL | null {
+  if (method !== "GET" || !["script", "stylesheet", "xhr", "fetch"].includes(resourceType)) return null;
+  try {
+    const url = normalizeInternalCrawlUrl(input, scope);
+    return url.origin === scope.origin ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+export function permittedRenderMime(resourceType: string, mime: string): boolean {
+  const type = mime.split(";", 1)[0].trim().toLowerCase();
+  if (resourceType === "script") return /^(?:application|text)\/(?:x-)?(?:javascript|ecmascript)$/.test(type);
+  if (resourceType === "stylesheet") return type === "text/css";
+  return type === "application/json" || /^application\/[a-z0-9.+-]+\+json$/.test(type) || type === "text/plain";
+}
+
+const renderCsp = [
+  "default-src 'none'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline'",
+  "connect-src 'self'",
+  "base-uri 'self'",
+  "form-action 'none'",
+  "frame-src 'none'",
+  "object-src 'none'",
+  "worker-src 'none'",
+  "sandbox allow-scripts allow-same-origin",
+].join("; ");
+
+type ResourceFetcher = typeof fetchResource;
+
+async function renderJavascript(
+  browser: Browser,
+  resource: Resource,
+  baseline: CrawlPageData,
+  deadline: number,
+  guard: (url: URL) => Promise<void>,
+  fetcher: ResourceFetcher,
+): Promise<{ data: CrawlPageData; rendering: Rendering; renderingNote?: string }> {
+  const partial = (data = baseline) => ({
+    data,
+    rendering: "partial" as const,
+    renderingNote: "JavaScript rendering was incomplete; cross-origin, unsafe or oversized requests and unsupported resources are blocked. This page is not scored.",
+  });
+  const renderDeadline = Math.min(deadline, Date.now() + RENDER_TIMEOUT_MS);
+  const context = await browser.newContext({ ...contextOptions, javaScriptEnabled: true });
+  try {
+    let incomplete = false;
+    await context.exposeBinding("__rankpulseRenderBlocked", () => { incomplete = true; });
+    await context.addInitScript(() => {
+      document.addEventListener("securitypolicyviolation", (event) => {
+        if (/^(script-src|connect-src|style-src|worker-src)/.test(event.effectiveDirective)) {
+          const report = (globalThis as typeof globalThis & { __rankpulseRenderBlocked?: () => Promise<void> }).__rankpulseRenderBlocked;
+          void report?.();
+        }
+      });
+      for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection", "WebTransport", "Worker", "SharedWorker"]) {
+        Object.defineProperty(globalThis, name, { value: undefined, configurable: false, writable: false });
+      }
+    });
+    await context.routeWebSocket("**/*", (socket) => socket.close({ code: 1008 }));
+    const page = await context.newPage();
+    context.on("page", (other) => { if (other !== page) void other.close().catch(() => undefined); });
+    let served = false;
+    let requests = 0;
+    let bytes = 0;
+    let active = 0;
+    const isMain = (request: Request): boolean => {
+      try { return request.frame() === page.mainFrame(); } catch { return false; }
+    };
+    await context.route("**/*", async (route) => {
+      const request = route.request();
+      if (!served && isMain(request) && request.isNavigationRequest() && request.url() === resource.url.href && request.method() === "GET") {
+        served = true;
+        await route.fulfill({
+          status: 200,
+          headers: {
+            "content-type": resource.headers["content-type"] ?? "text/html",
+            "content-security-policy": renderCsp,
+            "x-content-type-options": "nosniff",
+            "x-dns-prefetch-control": "off",
+            "referrer-policy": "no-referrer",
+          },
+          body: resource.body,
+        });
+        return;
+      }
+      const resourceType = request.resourceType();
+      const url = renderRequestUrl(request.url(), resource.url, request.method(), resourceType);
+      if (!url || request.isNavigationRequest() || !isMain(request) || requests >= MAX_RENDER_REQUESTS || active >= 4 || bytes >= MAX_RENDER_BYTES) {
+        if (["script", "stylesheet", "xhr", "fetch"].includes(resourceType) || request.isNavigationRequest()) incomplete = true;
+        await route.abort().catch(() => undefined);
+        return;
+      }
+      requests++;
+      active++;
+      try {
+        const exactOriginGuard = async (target: URL) => {
+          if (target.origin !== resource.url.origin) throw new CrawlUrlError("Render redirect outside origin.");
+          await guard(target);
+        };
+        const asset = await followRedirects(url, resource.url, MAX_RENDER_RESOURCE_BYTES, renderDeadline, exactOriginGuard, fetcher, "*/*");
+        const mime = asset.headers["content-type"] ?? "";
+        if (asset.status < 200 || asset.status >= 300 || !permittedRenderMime(resourceType, mime) || bytes + asset.body.length > MAX_RENDER_BYTES) {
+          throw new CrawlUrlError("Render resource not supported.");
+        }
+        bytes += asset.body.length;
+        await route.fulfill({
+          status: 200,
+          headers: { "content-type": mime, "x-content-type-options": "nosniff" },
+          body: asset.body,
+        });
+      } catch {
+        incomplete = true;
+        await route.abort().catch(() => undefined);
+      } finally {
+        active--;
+      }
+    });
+    page.on("pageerror", () => { incomplete = true; });
+    page.on("requestfailed", (request) => {
+      if (["script", "stylesheet", "xhr", "fetch"].includes(request.resourceType())) incomplete = true;
+    });
+    await page.goto(resource.url.href, { waitUntil: "domcontentloaded", timeout: timeLeft(renderDeadline, 8000) });
+    await page.waitForLoadState("networkidle", { timeout: timeLeft(renderDeadline, 3000) });
+    await page.waitForTimeout(timeLeft(renderDeadline, 500));
+    if (!served || page.url() !== resource.url.href) return partial();
+    const cdp = await context.newCDPSession(page);
+    const tree = await cdp.send("Page.getFrameTree");
+    const world = await cdp.send("Page.createIsolatedWorld", { frameId: tree.frameTree.frame.id, worldName: "RankPulseExtraction" });
+    const response = await within(cdp.send("Runtime.evaluate", {
+      contextId: world.executionContextId,
+      expression: `(${extractPageData.toString()})()`,
+      returnByValue: true,
+      timeout: timeLeft(renderDeadline, 3000),
+    }), timeLeft(renderDeadline, 3000));
+    const data = response.result.value as CrawlPageData | undefined;
+    if (!data || response.exceptionDetails || data.url !== resource.url.href || data.wordCount <= baseline.wordCount && data.h1Count <= baseline.h1Count && data.title === baseline.title) return partial();
+    if (incomplete) return partial(data);
+    return { data, rendering: "javascript", renderingNote: "Rendered using bounded same-origin JavaScript and read-only resources; third-party content is not loaded." };
+  } catch {
+    return partial();
+  } finally {
+    await context.close();
+  }
+}
+
 function publicError(error: unknown): string {
   if (error instanceof CrawlUrlError) return error.message;
   Sentry.captureException(new Error("Crawler operation failed."));
@@ -401,6 +591,10 @@ function publicError(error: unknown): string {
 }
 
 export async function crawlWebsite(input: string): Promise<CrawlResult> {
+  return crawlWebsiteWithFetcher(input, fetchResource);
+}
+
+export async function crawlWebsiteWithFetcher(input: string, fetcher: ResourceFetcher): Promise<CrawlResult> {
   const start = normalizeCrawlUrl(input);
   const startTime = Date.now();
   const deadline = startTime + CRAWL_TIMEOUT_MS;
@@ -408,25 +602,20 @@ export async function crawlWebsite(input: string): Promise<CrawlResult> {
   const queue: URL[] = [start];
   const discovered = new Set<string>([start.href]);
   const fetched = new Set<string>();
-  const guard = createRobotsGuard(start, deadline);
+  const guard = createRobotsGuard(start, deadline, fetcher);
 
   try {
     await guard(start);
 
     const browser = await chromium.launch({
-      headless: true,
-      chromiumSandbox: true,
+      ...browserOptions,
       timeout: timeLeft(deadline, 10000),
-      args: ["--host-resolver-rules=MAP * ~NOTFOUND"],
     });
 
     try {
       const context = await browser.newContext({
+        ...contextOptions,
         javaScriptEnabled: false,
-        serviceWorkers: "block",
-        offline: true,
-        acceptDownloads: false,
-        userAgent: USER_AGENT,
       });
 
       try {
@@ -446,7 +635,7 @@ export async function crawlWebsite(input: string): Promise<CrawlResult> {
           };
 
           try {
-            const resource = await followRedirects(url, start, MAX_HTML_BYTES, deadline, guard);
+            const resource = await followRedirects(url, start, MAX_HTML_BYTES, deadline, guard, fetcher);
             entry.finalUrl = resource.url.href;
             entry.status = resource.status;
             discovered.add(resource.url.href);
@@ -456,8 +645,15 @@ export async function crawlWebsite(input: string): Promise<CrawlResult> {
               throw new CrawlUrlError(`Website returned HTTP ${resource.status}.`);
             }
 
-            const data = await extractResource(context, resource, deadline);
-            entry.data = data;
+            const baseline = await extractResource(context, resource, deadline);
+            if (shouldRenderJavaScript(baseline, resource.body.toString("utf8"))) {
+              const rendered = await renderJavascript(browser, resource, baseline, deadline, guard, fetcher);
+              Object.assign(entry, rendered);
+            } else {
+              entry.data = baseline;
+              entry.rendering = "static";
+            }
+            const data = entry.data ?? baseline;
 
             for (const link of data.links) {
               if (!link.internal || discovered.size >= 100) continue;

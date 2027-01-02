@@ -1,0 +1,25 @@
+name: Audit smoke
+on:
+  push:
+    branches: ["dot/hardening-and-features"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  crawler:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build audit image
+        run: docker build --target smoke -t rankpulse-audit-smoke .
+      - name: Fetch and verify Playwright Chromium seccomp profile
+        run: |
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 https://raw.githubusercontent.com/microsoft/playwright/v1.66.1/utils/docker/seccomp_profile.json --output "$RUNNER_TEMP/playwright-seccomp.json"
+          printf '%s  %s\n' cc3e61cabda6bbc1e53e54d27ba4d55a9d3be829b6dd1a596f4a7b31b1cc7849 "$RUNNER_TEMP/playwright-seccomp.json" | sha256sum --check
+      - name: Verify Chromium and SEO crawler
+        run: docker run --rm --init --ipc=host --security-opt "seccomp=$RUNNER_TEMP/playwright-seccomp.json" -e DEBUG=pw:browser rankpulse-audit-smoke

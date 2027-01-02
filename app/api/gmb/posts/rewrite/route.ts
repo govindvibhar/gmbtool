@@ -1,3 +1,5 @@
+import { DraftQuotaError, releaseAiDraft, reserveAiDraft, type DraftLease } from "@/lib/billing/ai-draft-quota";
+import { hasPaidApiAccess } from "@/lib/billing/entitlements";
 import * as Sentry from "@sentry/nextjs";
 import { NextResponse } from "next/server";
 import { generateGmbPostRewrite, parseGmbPostRewritePreferences, type GmbPostRewritePreferences } from "@/lib/gmb/post-rewrite";
@@ -8,13 +10,6 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 30;
 
 const MAX_BODY_BYTES = 1024;
-const HOUR_MS = 60 * 60 * 1000;
-const WORKSPACE_COOLDOWN_MS = 5000;
-const MAX_WORKSPACE_REQUESTS = 10;
-const MAX_GLOBAL_REQUESTS = 30;
-const MAX_CONCURRENT = 2;
-const requests: { workspaceId: string; at: number }[] = [];
-const active = new Set<string>();
 
 class RequestError extends Error {
   constructor(message: string, readonly status: number) {
@@ -36,17 +31,6 @@ function reply(body: Record<string, unknown>, status: number, retryAfter?: numbe
 
 function report(message: string) {
   Sentry.captureException(new Error(message));
-}
-
-function takeQuota(workspaceId: string): boolean {
-  const now = Date.now();
-  while (requests.length && requests[0].at <= now - HOUR_MS) requests.shift();
-  if (active.size >= MAX_CONCURRENT || active.has(workspaceId) || requests.length >= MAX_GLOBAL_REQUESTS) return false;
-  const own = requests.filter((entry) => entry.workspaceId === workspaceId);
-  if (own.length >= MAX_WORKSPACE_REQUESTS || own.some((entry) => entry.at > now - WORKSPACE_COOLDOWN_MS)) return false;
-  requests.push({ workspaceId, at: now });
-  active.add(workspaceId);
-  return true;
 }
 
 async function readPreferences(request: Request): Promise<GmbPostRewritePreferences> {
@@ -87,7 +71,7 @@ async function readPreferences(request: Request): Promise<GmbPostRewritePreferen
 }
 
 async function handleDraft(request: Request) {
-  let acquired: string | null = null;
+  let acquired: DraftLease | null = null;
   try {
     const site = process.env.NEXT_PUBLIC_SITE_URL;
     if (!site) return reply({ error: "Google Business Profile is not configured." }, 503);
@@ -137,13 +121,10 @@ async function handleDraft(request: Request) {
       return reply({ error: "Connect your Google Business Profile first.", code: "connection_required" }, 409);
     }
 
-    if (!takeQuota(workspace.id)) {
-      return reply({ error: "Rewrite limit reached or another request is running. Try again later.", code: "rate_limit" }, 429, 60);
-    }
-    acquired = workspace.id;
+    acquired = await reserveAiDraft(user.id, "post_rewrite");
 
     if (request.signal.aborted) return reply({ error: "Request cancelled." }, 409);
-    const draft = await generateGmbPostRewrite(preferences);
+    const draft = await generateGmbPostRewrite(preferences, await hasPaidApiAccess(supabase, user.id));
 
     const { data: { user: currentUser }, error: currentAuthError } = await supabase.auth.getUser();
     if (currentAuthError || currentUser?.id !== user.id) return reply({ error: "Sign in to continue." }, 401);
@@ -179,11 +160,12 @@ async function handleDraft(request: Request) {
 
     return reply({ ...draft, status: "completed" }, 200);
   } catch (error) {
+    if (error instanceof DraftQuotaError) return reply({ error: error.message, code: error.status === 429 ? "rate_limit" : "quota_unavailable" }, error.status, error.status === 429 ? 60 : undefined);
     if (error instanceof RequestError) return reply({ error: error.message }, error.status);
     report("GBP post rewrite request failed.");
     return reply({ error: "Unable to generate a rewrite template. Try again later." }, 500);
   } finally {
-    if (acquired) active.delete(acquired);
+    if (acquired) await releaseAiDraft(acquired);
   }
 }
 

@@ -1,13 +1,21 @@
 "use client";
 
+import { isAiProvider, isAiProviderModel } from "@/lib/ai/models";
+
 import * as Sentry from "@sentry/nextjs";
 import { CheckCircle2, ChevronDown, Copy, ExternalLink, Flag, LoaderCircle, MapPin, MessageSquare, Search, ShieldCheck, Sparkles, Star, Unplug } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useId, useRef, useState } from "react";
 import { GmbPostScheduler } from "@/components/gmb-post-scheduler";
+import { GmbCreateProfile, GmbVerifyProfile } from "@/components/gmb-onboarding";
 import { GmbPostManager } from "@/components/gmb-post-manager";
+import { GmbProfileCompleteness } from "@/components/gmb-profile-completeness";
+import { GmbReviewShare } from "@/components/gmb-review-share";
+import { validatedGoogleReviewUri } from "@/lib/gmb/review-link";
+import { GmbPerformance } from "@/components/gmb-performance";
 import { GmbPerformanceReport } from "@/components/gmb-performance-report";
 import { GmbLocationDirectory } from "@/components/gmb-location-directory";
+import { GmbRankTracker } from "@/components/gmb-rank-tracker";
 import { GmbActionChecklist, parseGmbActionPlan } from "@/components/gmb-action-checklist";
 import type { GmbActionPlan } from "@/lib/gmb/action-plan";
 import type { GmbAuditCheck, GmbAuditResult, GmbCheckStatus, GmbSeverity } from "@/lib/gmb/audit";
@@ -26,20 +34,23 @@ type ReviewEditor = {
   copied: boolean | null;
   approvedText: string | null;
 };
-type ReviewsResponse = GmbReviewPage & { fetchedAt: string };
+type ReviewsResponse = GmbReviewPage & { fetchedAt: string; alerts: { state: "baseline" | "checked" | "unavailable"; newIds: string[] } | null };
 type ReplyFilter = "all" | "replied" | "unreplied";
 type RatingFilter = "all" | "1" | "2" | "3" | "4" | "5" | "unknown";
-type AuditResponse = { locationName: string; audit: GmbAuditResult; auditedAt: string; actionPlan: GmbActionPlan | null };
+type AuditResponse = { locationName: string; audit: GmbAuditResult; reviewUri: string | null; auditedAt: string; actionPlan: GmbActionPlan | null };
 type PageKind = "accounts" | "locations";
 
 interface GmbDashboardProps {
   enabled: boolean;
   connectionStatus: ConnectionStatus;
   callbackStatus?: string;
+  performanceEnabled?: boolean;
   replyPublishEnabled?: boolean;
   postScheduleEnabled?: boolean;
   postDeleteEnabled?: boolean;
   postRepublishEnabled?: boolean;
+  onboardingEnabled?: boolean;
+  rankEnabled?: boolean;
 }
 
 const buttonClass = "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground transition hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
@@ -195,6 +206,7 @@ function parseAudit(data: unknown, expectedName: string): AuditResponse {
   return {
     locationName: expectedName,
     auditedAt: value.auditedAt,
+    reviewUri: validatedGoogleReviewUri(value.reviewUri),
     audit: parsedAudit,
     actionPlan: value.actionPlanStatus === "ready" ? parseGmbActionPlan(value.actionPlan, parsedAudit, value.auditedAt) : null,
   };
@@ -214,8 +226,8 @@ function parseFixDraft(data: unknown, field: GmbFixField): GmbFixDraft {
     throw new Error("Invalid GBP fix draft response.");
   }
   const draft = { field, instructions: value.instructions, draft: value.draft, verification: value.verification, requiresReview: true as const };
-  if (value.source === "gemini" && value.model === "gemini-3.1-flash-lite") {
-    return { ...draft, source: "gemini", model: value.model };
+  if (isAiProvider(value.source) && isAiProviderModel(value.source, value.model)) {
+    return { ...draft, source: value.source, model: value.model };
   }
   if (value.source === "template" && typeof value.reason === "string" && draftReasons.has(value.reason)) {
     return { ...draft, source: "template", reason: value.reason as Extract<GmbFixDraft, { source: "template" }>["reason"] };
@@ -239,8 +251,8 @@ function parseReviewDraft(data: unknown, tone: GmbReplyTone, language: GmbReplyL
     throw new Error("Invalid GBP review reply draft.");
   }
   const draft = { tone, language, draft: value.draft, requiresReview: true as const };
-  if (value.source === "gemini" && value.model === "gemini-3.1-flash-lite") {
-    return { ...draft, source: "gemini", model: value.model };
+  if (isAiProvider(value.source) && isAiProviderModel(value.source, value.model)) {
+    return { ...draft, source: value.source, model: value.model };
   }
   if (value.source === "template" && typeof value.reason === "string" && draftReasons.has(value.reason)) {
     return { ...draft, source: "template", reason: value.reason as Extract<GmbReviewReplyDraft, { source: "template" }>["reason"] };
@@ -309,8 +321,15 @@ function parseReviews(data: unknown, accountName: string, locationName: string):
     };
   });
   if (new Set(items.map((item) => item.reviewId)).size !== items.length) throw new Error("Duplicate GBP reviews.");
+  const alerts = value.alerts == null ? null : object(value.alerts);
+  if (value.alerts != null && (!alerts || !["baseline", "checked", "unavailable"].includes(String(alerts.state)) ||
+      !Array.isArray(alerts.newIds) || alerts.newIds.length > items.length ||
+      alerts.newIds.some((id) => typeof id !== "string" || !items.some((item) => item.reviewId === id)))) {
+    throw new Error("Invalid GBP review alerts.");
+  }
   return {
     items,
+    alerts: alerts ? { state: alerts.state as NonNullable<ReviewsResponse["alerts"]>["state"], newIds: alerts.newIds as string[] } : null,
     averageRating: value.averageRating,
     totalReviewCount: value.totalReviewCount,
     nextPageToken: value.nextPageToken,
@@ -484,7 +503,7 @@ function Score({ audit }: { audit: GmbAuditResult }) {
   );
 }
 
-export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyPublishEnabled = false, postScheduleEnabled = false, postDeleteEnabled = false, postRepublishEnabled = false }: GmbDashboardProps) {
+export function GmbDashboard({ enabled, connectionStatus, callbackStatus, performanceEnabled = false, replyPublishEnabled = false, postScheduleEnabled = false, postDeleteEnabled = false, postRepublishEnabled = false, onboardingEnabled = false, rankEnabled = false }: GmbDashboardProps) {
   const router = useRouter();
   const accountId = useId();
   const locationId = useId();
@@ -838,7 +857,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
           </button>
         ) : (
           <div className="space-y-3">
-            <p role="status" className="text-xs font-medium text-muted-foreground">{editor.draft.source === "gemini" ? "AI-generated draft" : "Standard reply template · AI unavailable"}</p>
+            <p role="status" className="text-xs font-medium text-muted-foreground">{editor.draft.source !== "template" ? `AI-generated draft · ${editor.draft.source}` : "Standard reply template · AI unavailable"}</p>
             <label htmlFor={reviewEditorId + "-text"} className="block text-sm font-medium">Edit reply</label>
             <textarea id={reviewEditorId + "-text"} value={editor.draft.draft} maxLength={600} rows={5} disabled={busy}
               className="w-full resize-y rounded-lg border bg-card p-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2"
@@ -916,7 +935,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
           </button>
         ) : (
           <section aria-label={`${check.label} fix draft`} className="space-y-3 rounded-lg border bg-background p-3 sm:p-4">
-            <h6 className="flex items-center gap-2 text-sm font-semibold"><Sparkles className="size-4 text-primary" aria-hidden="true" />{draft.source === "gemini" ? "AI fix draft" : "Standard fix template"}</h6>
+            <h6 className="flex items-center gap-2 text-sm font-semibold"><Sparkles className="size-4 text-primary" aria-hidden="true" />{draft.source !== "template" ? `AI fix draft · ${draft.source}` : "Standard fix template"}</h6>
             {draft.source === "template" && <p className="text-xs text-muted-foreground">AI is unavailable. Use this standard template instead.</p>}
             <p className="whitespace-pre-wrap break-words text-sm">{draft.instructions}</p>
             <label className="block text-xs font-medium" htmlFor={`${locationId}-draft-${field}`}>Editable draft</label>
@@ -1012,6 +1031,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
                 </div>
               </div>
             )}
+            {onboardingEnabled && ACCOUNT.test(accountName) && <GmbCreateProfile key={"create:" + accountName} accountName={accountName} />}
             {accountCursor && accounts.length >= 1000 && <p className="text-xs text-muted-foreground">The account selection list is limited to 1,000 entries.</p>}
             {ACCOUNT.test(accountName) && (locationsLoaded || pending === "locations") && (
               <GmbLocationDirectory
@@ -1028,7 +1048,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
             {selectedLocation && (
               <button type="button" disabled={busy} onClick={runAudit} className={`w-full sm:w-auto ${buttonClass}`}>{pending === "audit" ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> : <Search className="size-4" aria-hidden="true" />} {pending === "audit" ? "Auditing profile…" : "Run 12-point audit"}</button>
             )}
-            {selectedLocation && ACCOUNT.test(accountName) && LOCATION.test(locationName) && (
+            {performanceEnabled && selectedLocation && ACCOUNT.test(accountName) && LOCATION.test(locationName) && (
               <GmbPerformanceReport
                 key={"performance:" + accountName + "/" + locationName}
                 locationName={locationName}
@@ -1038,6 +1058,10 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
                 onConnectionChanged={onPerformanceConnectionChanged}
               />
             )}
+            {rankEnabled && selectedLocation && LOCATION.test(locationName) && (
+              <GmbRankTracker key={"rank:" + accountName + "/" + locationName} locationName={locationName} />
+            )}
+            {onboardingEnabled && selectedLocation && <GmbVerifyProfile key={"verify:" + accountName + "/" + locationName} accountName={accountName} locationName={locationName} locationTitle={selectedLocation.title || "Selected business"} />}
             {postScheduleEnabled && selectedLocation && ACCOUNT.test(accountName) && LOCATION.test(locationName) && (
               <GmbPostScheduler
                 key={"scheduler:" + accountName + "/" + locationName}
@@ -1063,6 +1087,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
                 onConnectionChanged={onPostConnectionChanged}
               />
             )}
+            {performanceEnabled && selectedLocation && LOCATION.test(locationName) && <GmbPerformance key={locationName} locationName={locationName} />}
             {selectedLocation && (
               <section className="space-y-4 border-t pt-5" aria-label="Google reviews">
                 <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1075,9 +1100,10 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
                     {reviews ? "Refresh latest reviews" : "Load reviews"}
                   </button>
                 </div>
-                {!reviews && <p className="text-xs text-muted-foreground">Load reviews from Google for this verified location. Reviews are not saved to RankPulse.</p>}
+                {!reviews && <p className="text-xs text-muted-foreground">Load reviews from Google for this verified location. Review content is not stored. The first check starts a private in-app alert baseline; later checks flag new reviews among the latest page. No background or external messages are sent.</p>}
                 {reviews && (
                   <div className="space-y-4">
+                    {reviews.alerts && <p role="status" className="rounded-lg border bg-muted p-3 text-sm">{reviews.alerts.state === "baseline" ? "Review alert baseline started. Refresh later to check for newly created reviews." : reviews.alerts.state === "unavailable" ? "Review alert history is unavailable. The reviews below are still available." : reviews.alerts.newIds.length ? `${reviews.alerts.newIds.length} new review(s) since your last successful check on this loaded page. You can draft replies below.` : "No reviews created since your last successful check were detected on this loaded page."} Alerts cover at most the latest 20 reviews ordered by update time, not continuous monitoring. Delayed or older reviews may be missed. A baseline expires after 30 days without a check.</p>}
                     {publishNotice && <p role="status" className="rounded-lg border bg-background p-3 text-sm">{publishNotice}</p>}
                     <div className="grid gap-3 sm:grid-cols-2">
                       <article className="rounded-xl border bg-background p-4"><p className="text-sm text-muted-foreground">Google rating</p><p className="mt-2 flex items-center gap-2 text-3xl font-semibold tabular-nums"><Star className="size-6 fill-amber-400 text-amber-500" aria-hidden="true" />{reviews.averageRating === null ? "—" : reviews.averageRating.toFixed(1)}{reviews.averageRating !== null && <span className="text-sm font-normal text-muted-foreground">/ 5</span>}</p></article>
@@ -1101,6 +1127,7 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
                           <li key={review.reviewId} className="space-y-3 py-4">
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <span className="inline-flex items-center gap-1 text-sm font-semibold"><Star className="size-4 fill-amber-400 text-amber-500" aria-hidden="true" />{review.rating === null ? "Rating unavailable" : `${review.rating} / 5`}</span>
+                              {reviews.alerts?.newIds.includes(review.reviewId) && <span className="rounded-full bg-primary/10 px-2.5 py-1 text-xs font-semibold text-primary">New</span>}
                               <span className={`rounded-full px-2.5 py-1 text-xs font-medium ${review.reply ? "bg-accent text-accent-foreground" : "bg-amber-50 text-amber-800"}`}>{review.reply ? "Replied" : "Needs reply"}</span>
                             </div>
                             <time className="block text-xs text-muted-foreground" dateTime={review.updatedAt}>{formatReviewDate(review.updatedAt)}</time>
@@ -1147,6 +1174,9 @@ export function GmbDashboard({ enabled, connectionStatus, callbackStatus, replyP
                   />
                 ) : <p className="rounded-lg border p-3 text-xs text-muted-foreground">Action plan tracking is temporarily unavailable. Audit recommendations are still available below.</p>}
                 <p className="text-xs text-muted-foreground">RankPulse scores only assessed checks. Coverage shows how much could be assessed; this is not a Google Maps ranking or guarantee.</p>
+
+                <GmbProfileCompleteness checks={result.audit.checks} />
+                <GmbReviewShare key={result.locationName + ":" + (result.reviewUri ?? "")} reviewUri={result.reviewUri} />
                 <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="font-semibold text-sm">{showAll ? "All 12 checks" : "Recommended improvements"}</h4><button type="button" className={secondaryClass} onClick={() => setShowAll(!showAll)}>{showAll ? "Show improvements" : "Show all checks"}</button></div>
                 {!showAll && result.audit.issues.length === 0 && <p className="flex items-start gap-2 rounded-lg bg-accent p-3 text-sm text-accent-foreground"><CheckCircle2 className="size-5 shrink-0" aria-hidden="true" />No fixes or review items were identified in the assessed data. Check coverage before drawing conclusions.</p>}
                 <ul className="divide-y rounded-xl border px-4">

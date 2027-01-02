@@ -3,6 +3,8 @@ import { createClient as createAdminClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
 import { GmbApiError } from "@/lib/gmb/client";
 import { listGmbReviews } from "@/lib/gmb/reviews";
+import { reviewLocationKey } from "@/lib/gmb/review-alerts";
+import { newReviewIds } from "@/lib/gmb/review-alert-data";
 import { encryptGmbRefreshToken, GmbOAuthError, GMB_SCOPE, refreshGmbAccessToken } from "@/lib/gmb/oauth";
 import { createClient } from "@/lib/supabase/server";
 
@@ -236,6 +238,7 @@ async function handleReviews(request: Request) {
       connectionVersion = updated.updated_at;
     }
 
+    const checkedAt = new Date().toISOString();
     const page = await listGmbReviews(
       tokens.accessToken,
       selection.accountName,
@@ -259,6 +262,23 @@ async function handleReviews(request: Request) {
 
     if (!current) return reply({ error: "Your Google connection changed. Try again.", code: "connection_changed" }, 409);
 
+    let alerts: { state: "baseline" | "checked" | "unavailable"; newIds: string[] } | null = null;
+    if (!selection.pageToken) {
+      const { data: previousCheck, error: alertError } = await admin.rpc("advance_gmb_review_alert_cursor", {
+        p_workspace_id: workspace.id,
+        p_connection_id: connection.id,
+        p_connection_version: connectionVersion,
+        p_location_key: reviewLocationKey(workspace.id, selection.accountName, selection.locationName),
+        p_checked_at: checkedAt,
+      });
+      if (alertError?.message === "CONNECTION_CHANGED") return reply({ error: "Your Google connection changed. Try again.", code: "connection_changed" }, 409);
+      if (alertError || (previousCheck !== null && typeof previousCheck !== "string")) {
+        report("GBP review alert cursor could not be advanced.");
+        alerts = { state: "unavailable", newIds: [] };
+      } else {
+        alerts = { state: previousCheck ? "checked" : "baseline", newIds: newReviewIds(page.items, previousCheck, checkedAt) };
+      }
+    }
     return reply({
       kind: "reviews",
       accountName: selection.accountName,
@@ -268,6 +288,7 @@ async function handleReviews(request: Request) {
       totalReviewCount: page.totalReviewCount,
       nextPageToken: page.nextPageToken,
       fetchedAt: new Date().toISOString(),
+      alerts,
     }, 200);
   } catch (error) {
     if (error instanceof RequestError) return reply({ error: error.message }, error.status);
