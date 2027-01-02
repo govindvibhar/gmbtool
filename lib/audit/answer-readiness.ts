@@ -169,7 +169,7 @@ function auditPage(data: CrawlPageData): ReadinessPage {
 export function auditAnswerReadiness(result: CrawlResult): AnswerReadinessAudit {
   const byUrl = new Map<string, ReadinessPage>();
   for (const page of result.pages) {
-    if (page.data && !byUrl.has(page.data.url)) {
+    if (page.data && page.rendering !== "partial" && !byUrl.has(page.data.url)) {
       byUrl.set(page.data.url, auditPage(page.data));
     }
   }

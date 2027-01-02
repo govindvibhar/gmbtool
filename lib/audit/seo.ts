@@ -59,7 +59,7 @@ function duplicates(result: CrawlResult): DuplicateCounts {
   const descriptions = new Map<string, Set<string>>();
   for (const page of result.pages) {
     const data = page.data;
-    if (!data || noindex(data.metaRobots) || noindex(data.googlebot)) continue;
+    if (!data || page.rendering === "partial" || noindex(data.metaRobots) || noindex(data.googlebot)) continue;
     addDuplicate(titles, data.title, data.url);
     addDuplicate(descriptions, data.metaDescription, data.url);
   }
@@ -95,6 +95,7 @@ function auditPage(page: CrawledPage, counts: DuplicateCounts): SeoPageAudit {
   };
 
   const data = page.data;
+  if (page.rendering === "partial") return { url, score: null, issues };
   if (!data) {
     issue(
       page.status === 404 || page.status === 410 ? "high" : "medium",
