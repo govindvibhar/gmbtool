@@ -80,10 +80,12 @@ function reportHtml(audit: AuditRow): string {
 
   const pages = list(data.pages).slice(0, 10).map(value => {
     const page = record(value);
-    const scanned = page.data !== null && typeof page.data === "object" && !Array.isArray(page.data);
+    const scanned = page.data !== null && typeof page.data === "object" && !Array.isArray(page.data) && page.rendering !== "partial";
     return {
       url: escape(page.finalUrl) || escape(page.requestedUrl) || "Unknown page",
       scanned,
+      partial: page.rendering === "partial",
+      renderingNote: escape(page.renderingNote, 500),
       status: typeof page.status === "number" && Number.isInteger(page.status) ? `HTTP ${page.status}` : "",
       error: escape(page.error, 500),
     };
@@ -104,7 +106,7 @@ function reportHtml(audit: AuditRow): string {
       <p><b>Recommended fix:</b> ${issue.fix}</p>
     </article>`).join("");
 
-  const coverage = pages.map(page => `<tr><td>${page.url}${page.error ? `<small>${page.error}</small>` : ""}</td><td>${page.scanned ? "Scanned" : "Not scanned"}${page.status ? `<small>${page.status}</small>` : ""}</td></tr>`).join("");
+  const coverage = pages.map(page => `<tr><td>${page.url}${page.error ? `<small>${page.error}</small>` : ""}${page.renderingNote ? `<small>${page.renderingNote}</small>` : ""}</td><td>${page.partial ? "Partial (not scored)" : page.scanned ? "Scanned" : "Not scanned"}${page.status ? `<small>${page.status}</small>` : ""}</td></tr>`).join("");
   const ai = gemini.status === "completed" ? "Optional AI suggestions are included; review before applying."
     : gemini.status === "failed" ? "AI suggestions were unavailable; standard checks are shown."
     : "Standard checks shown without AI suggestions.";
@@ -144,11 +146,11 @@ th:last-child { width: 28%; }
 <header><div class="brand">RankPulse</div><h1>Website audit report</h1><p>${escape(audit.sites.url)}</p><p class="muted">${escape(date(audit.created_at))} · Private report</p></header>
 ${hasAnalysis ? "" : '<p>This older audit has no saved analysis. Run a new scan for recommendations.</p>'}
 <div class="cards">${cards}</div>
-<p class="muted">Scores describe captured pages and heuristic diagnostics, not search rankings or verified AI citations. JavaScript content may be missing.</p>
+<p class="muted">Scores describe captured pages and heuristic diagnostics, not search rankings or verified AI citations. Pages with incomplete JavaScript rendering are excluded from scoring.</p>
 <h2>Issues and recommended fixes</h2><p class="muted">${findings.length} findings. ${ai}</p>
 ${findings.length > MAX_FINDINGS ? `<p>PDF shows the first ${MAX_FINDINGS} findings by severity. See the online report for more.</p>` : ""}
 ${issueRows || "<p>No saved findings.</p>"}
-<h2>Crawl coverage</h2><p>${pages.filter(page => page.scanned).length} of ${pages.length} attempted pages scanned.</p>
+<h2>Crawl coverage</h2><p>${pages.filter(page => page.scanned).length} of ${pages.length} attempted pages reliably scanned.</p>
 <table><thead><tr><th>Page</th><th>Status</th></tr></thead><tbody>${coverage}</tbody></table>
 </body></html>`;
 }
