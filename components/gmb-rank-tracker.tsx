@@ -19,6 +19,16 @@ type Week = {
   declined: number | null;
 };
 
+type Competitor = {
+  placeId: string;
+  rankedPoints: number;
+  visibility: number | null;
+  top3: number | null;
+  average: number | null;
+  best: number | null;
+};
+type Comparison = { scanId: string; comparablePoints: number; totalPoints: number; depth: number; own: Competitor; competitors: Competitor[] };
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const control = "min-h-11 w-full rounded-lg border bg-background px-3 py-2 text-sm disabled:opacity-60";
 const button = "inline-flex min-h-11 items-center justify-center rounded-lg border bg-background px-4 py-2 text-sm font-medium disabled:opacity-50 hover:bg-muted";
@@ -133,6 +143,62 @@ function RankHistory({ weeks }: { weeks: Week[] }) {
   );
 }
 
+function competitorRow(value: unknown, points: number, depth: number): Competitor {
+  const row = record(value);
+  if (typeof row.placeId !== "string" || !/^[\x21-\x7e]{1,255}$/.test(row.placeId) ||
+      typeof row.rankedPoints !== "number" || !Number.isInteger(row.rankedPoints) ||
+      row.rankedPoints < 0 || row.rankedPoints > points) throw new Error("Invalid competitor row.");
+  return {
+    placeId: row.placeId, rankedPoints: row.rankedPoints,
+    visibility: metric(row.visibilityPercent, 0, 100), top3: metric(row.top3Percent, 0, 100),
+    average: metric(row.averageRank, 1, depth), best: metric(row.bestRank, 1, depth),
+  };
+}
+
+function comparisonRow(scanId: string, value: unknown): Comparison {
+  const row = record(value);
+  if (typeof row.totalPoints !== "number" || ![9, 25, 49].includes(row.totalPoints) ||
+      typeof row.comparablePoints !== "number" || !Number.isInteger(row.comparablePoints) ||
+      row.comparablePoints < 0 || row.comparablePoints > row.totalPoints ||
+      typeof row.searchDepth !== "number" || !Number.isInteger(row.searchDepth) ||
+      row.searchDepth < 1 || row.searchDepth > 100 ||
+      !Array.isArray(row.competitors) || row.competitors.length > 5) throw new Error("Invalid competitor comparison.");
+  const own = competitorRow(row.ownBusiness, row.comparablePoints, row.searchDepth);
+  const competitors = row.competitors.map((item: unknown) => competitorRow(item, row.comparablePoints as number, row.searchDepth as number));
+  if (new Set([own, ...competitors].map((item) => item.placeId)).size !== competitors.length + 1) {
+    throw new Error("Duplicate competitor.");
+  }
+  return { scanId, totalPoints: row.totalPoints, comparablePoints: row.comparablePoints, depth: row.searchDepth, own, competitors };
+}
+
+function CompetitorComparison({ comparison }: { comparison: Comparison }) {
+  return (
+    <section className="min-w-0 rounded-xl border bg-card p-3 sm:p-5" aria-label="Competitor comparison">
+      <h3 className="font-semibold">Competitor comparison</h3>
+      <p className="mt-1 text-xs text-muted-foreground">{comparison.comparablePoints} of {comparison.totalPoints} grid points have comparable search results (top {comparison.depth}).</p>
+      {comparison.comparablePoints === 0 ? <p className="mt-3 rounded-lg bg-muted p-3 text-sm">No comparable competitor data was saved for this scan. A new supported scan is needed.</p> : <>
+        {comparison.comparablePoints < comparison.totalPoints && <p className="mt-2 text-xs text-muted-foreground">Partial coverage: these percentages apply only to comparable points.</p>}
+        <div className="mt-3 overflow-x-auto">
+          <table className="w-full min-w-[37rem] text-left text-sm">
+            <thead className="text-xs text-muted-foreground"><tr><th className="p-2">Business</th><th className="p-2">Visibility</th><th className="p-2">Top 3</th><th className="p-2">Average rank</th><th className="p-2">Best rank</th></tr></thead>
+            <tbody>{[comparison.own, ...comparison.competitors].map((item, i) => (
+              <tr key={item.placeId} className={i === 0 ? "border-t bg-muted/50" : "border-t"}>
+                <th scope="row" className="max-w-48 p-2 font-medium">{i === 0 ? "Your business" : "Competitor " + i}<span className="block break-all text-xs font-normal text-muted-foreground">{item.placeId}</span></th>
+                <td className="p-2 tabular-nums">{displayMetric(item.visibility, "%")}<span className="block text-xs text-muted-foreground">{item.rankedPoints} points</span></td>
+                <td className="p-2 tabular-nums">{displayMetric(item.top3, "%")}</td>
+                <td className="p-2 tabular-nums">{displayMetric(item.average)}</td>
+                <td className="p-2 tabular-nums">{displayMetric(item.best)}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>
+        {comparison.competitors.length === 0 && <p className="mt-2 text-sm text-muted-foreground">No other businesses were observed in comparable results.</p>}
+        <p className="mt-2 text-xs text-muted-foreground">Businesses are identified by observed place ID. Names, ratings, reviews, photos and posting activity are not available from saved rank data.</p>
+      </>}
+    </section>
+  );
+}
+
 async function request(url: string, signal: AbortSignal, body?: Record<string, unknown>) {
   const response = await fetch(url, {
     method: body ? "POST" : "GET",
@@ -155,6 +221,7 @@ export function GmbRankTracker({ locationName }: { locationName: string }) {
   const [scans, setScans] = useState<Scan[]>([]);
   const [detail, setDetail] = useState<Detail | null>(null);
   const [history, setHistory] = useState<{ scanId: string; weeks: Week[] } | null>(null);
+  const [comparison, setComparison] = useState<Comparison | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [term, setTerm] = useState("");
   const [latitude, setLatitude] = useState("");
@@ -223,6 +290,7 @@ export function GmbRankTracker({ locationName }: { locationName: string }) {
     if (scan.id !== scanId) throw new Error("Unexpected scan.");
     setDetail(scan);
     setHistory(null);
+    setComparison(null);
   }
 
   async function loadHistory(keywordId: string, scanId: string, signal: AbortSignal) {
@@ -233,6 +301,12 @@ export function GmbRankTracker({ locationName }: { locationName: string }) {
     const weeks = data.weeks.map(weekRow);
     if (new Set(weeks.map((week) => week.weekStart)).size !== 12) throw new Error("Duplicate history week.");
     setHistory({ scanId, weeks });
+  }
+
+  async function loadComparison(keywordId: string, scanId: string, signal: AbortSignal) {
+    const data = await request(resultsUrl(keywordId, scanId) + "&comparison=1", signal);
+    if (data.scanId !== scanId) throw new Error("Unexpected comparison scan.");
+    setComparison(comparisonRow(scanId, data.comparison));
   }
 
   function createKeyword(event: FormEvent) {
@@ -260,6 +334,7 @@ export function GmbRankTracker({ locationName }: { locationName: string }) {
       setScans([]);
       setDetail(null);
       setHistory(null);
+    setComparison(null);
       setTerm("");
       setMessage("Keyword saved. No ranking requests were sent.");
       await loadScans(keyword.id, signal);
@@ -337,7 +412,7 @@ export function GmbRankTracker({ locationName }: { locationName: string }) {
           <label className="block text-sm">Saved keyword
             <select className={control} value={selected} disabled={busy} onChange={(e) => {
               const id = e.target.value;
-              setSelected(id); setScans([]); setDetail(null); setHistory(null); setHasMore(false);
+              setSelected(id); setScans([]); setDetail(null); setHistory(null); setComparison(null); setHasMore(false);
               if (id) void run((signal) => loadScans(id, signal));
             }}>
               <option value="">Choose a keyword</option>
@@ -375,6 +450,10 @@ export function GmbRankTracker({ locationName }: { locationName: string }) {
           {history?.scanId === detail.id ? "Refresh 12-week trend" : "View 12-week ranking trend"}
         </button>
         {history?.scanId === detail.id && <RankHistory weeks={history.weeks} />}
+        {(detail.status === "completed" || detail.status === "partial") && <button type="button" className={button} disabled={busy || !keyword} onClick={() => keyword && void run((signal) => loadComparison(keyword.id, detail.id, signal))}>
+          {comparison?.scanId === detail.id ? "Refresh competitor comparison" : "Compare competitors"}
+        </button>}
+        {comparison?.scanId === detail.id && <CompetitorComparison comparison={comparison} />}
       </>}
     </section>
   );
